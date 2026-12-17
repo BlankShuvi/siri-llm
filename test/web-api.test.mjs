@@ -60,7 +60,9 @@ test("state：服务商清单包含每家的默认模型、能不能画图、能
 		["grok", "claude", "openai", "gemini", "deepseek", "relay"],
 	);
 	const by = id => providers.find(item => item.id === id);
-	assert.deepEqual(by("grok"), { id: "grok", label: "Grok", arg: "Grok", model: "grok-4.7", relay: false, balance: false, image: { model: "grok-imagine-image-2.0" } });
+	assert.deepEqual(by("grok"), { id: "grok", label: "Grok", arg: "Grok", format: "responses", model: "grok-4.7", relay: false, balance: false, image: { model: "grok-imagine-image-2.0" } });
+	assert.equal(by("openai").format, "responses");
+	assert.equal(by("gemini").format, "gemini");
 	assert.equal(by("deepseek").balance, true);
 	assert.equal(by("deepseek").image, null);
 	assert.equal(by("claude").image, null);
@@ -243,6 +245,28 @@ test("test：不写问题就问「只回复：pong」；问题太长会截断；
 	assert.equal(asked[2].length, 2000);
 });
 
+test("test：开启联网搜索时带上 serverTools，并返回来源条数", async t => {
+	const up = await startUpstream((req, res) => {
+		reply(res, {
+			output: [
+				{
+					type: "message",
+					role: "assistant",
+					content: [{ type: "output_text", text: "东京今天小雨 6°C。", annotations: [{ type: "url_citation", url: "https://example.com/wx", title: "天气预报" }] }],
+				},
+			],
+		});
+	});
+	t.after(() => up.close());
+	fresh({ Provider: "relay", RelayURL: `${up.url}/v1`, RelayFormat: "responses", RelayModel: "gpt-6.2-sol", WebSearch: "1" });
+	const res = await api("test", { prompt: "东京今天天气" });
+	assert.equal(res.ok, true);
+	assert.equal(res.reply, "东京今天小雨 6°C。");
+	assert.equal(res.sources, 1);
+	assert.equal(up.requests[0].url, "/v1/responses");
+	assert.deepEqual(up.requests[0].body.tools, [{ type: "web_search" }]);
+});
+
 test("test：模型出错时返回原因并记为失败；配置不完整时不发请求；草稿不合规矩时 400", async t => {
 	const up = await startFakeProvider({ chat: () => ({ status: 401, body: { error: { message: "密钥无效" } } }) });
 	t.after(() => up.close());
@@ -316,6 +340,15 @@ test("models：给绘图列模型时用绘图服务商的地址和密钥（OpenA
 
 	assert.deepEqual(await api("models", { target: "image" }), { ok: false, error: "还没有选绘图的服务商。" });
 	assert.deepEqual(await api("models", { target: "image", values: { ImageProvider: "openai" } }), { ok: false, error: "ChatGPT 的密钥没填，画图要用它。" });
+
+	surge.route = url => url.replace("https://generativelanguage.googleapis.com", up.url);
+	t.after(() => {
+		surge.route = url => url;
+	});
+	const gem = await api("models", { target: "image", values: { ImageProvider: "gemini", GeminiKey: "AIza-img" } });
+	assert.deepEqual(gem.models, ["img-1", "img-2"]);
+	assert.equal(up.requests.at(-1).url, "/v1beta/models?pageSize=1000");
+	assert.equal(up.requests.at(-1).headers["x-goog-api-key"], "AIza-img");
 });
 
 test("models：上游报错时返回原因；策略来自草稿", async t => {

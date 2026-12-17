@@ -28,6 +28,8 @@ The module intercepts four kinds of requests, all handled locally on the phone:
 
 First make sure Surge has MITM enabled and the certificate trusted, and that Siri's traffic goes through Surge.
 
+Apple Intelligence in mainland China supports only English and Simplified Chinese; set the device language and the Siri language to the same one, see [Apple's note](https://support.apple.com/en-us/127035). The system decides this; the module has no control over it.
+
 Install the module in Surge (see [README](../README.en.md#installation) for the link); the script downloads automatically. Scripts update once a day by default; to use a new version immediately, update the module manually in Surge.
 
 For building it yourself or placing scripts in a local config directory, see [Development](DEVELOPMENT.en.md#self-hosting-scripts).
@@ -48,6 +50,7 @@ These tools each have a config file; links are in the [README](../README.en.md#i
 - Stash override arguments: the four takeover switches are switches; provider, relay format, and log level are select lists; the rest are text fields. Override arguments require Stash 5.0+.
 - In the settings panel, "Restore module arguments" is called "Restore plugin arguments" in Loon, "Restore override arguments" in Stash, and "Restore defaults" in Quantumult X and Shadowrocket.
 - For Shadowrocket, install the dedicated `Siri.LLM.shadowrocket.sgmodule`, not the Surge one. It requires 2.2.78 or later, and scripts run in its WebView engine. `Policy` has not been verified on Shadowrocket; leaving it empty is recommended.
+- If Shadowrocket stops intercepting after a module update, create the HTTPS decryption certificate again to recover.
 - Quantumult X scripts cannot pass requests through unchanged: when a takeover switch is off or a request is unrecognized, the script re-sends the original request to Qwen itself and returns Qwen's answer.
 
 ## Module Arguments
@@ -63,8 +66,8 @@ These arguments can also be changed in the [settings panel](#settings-panel); it
 | `OpenAIKey`, `OpenAIModel` | GPT API key and model name |
 | `GeminiKey`, `GeminiModel` | Gemini API key and model name |
 | `DeepSeekKey`, `DeepSeekModel` | DeepSeek API key and model name |
-| `RelayURL`, `RelayKey`, `RelayModel`, `RelayFormat` | General relay: URL, key, model name, and format (`openai` or `anthropic`) |
-| `WebSearch` | DeepSeek web search: `0` (off) by default; set to `1` to enable. Only works with `deepseek-flash`, and image generation is unavailable when enabled; see [Web Search](#web-search) |
+| `RelayURL`, `RelayKey`, `RelayModel`, `RelayFormat` | General relay: URL, key, model name, and format (`openai`, `responses`, or `anthropic`) |
+| `WebSearch` | Web search: `0` (off) by default; set to `1` to enable. Supports built-in Grok / Claude / ChatGPT / Gemini / DeepSeek (`deepseek-flash`), plus Responses and Claude format relays/custom providers, for Siri conversation and Visual Intelligence; see [Web Search](#web-search) |
 | `ImageProvider`, `ImageModel` | Image provider (`grok` / `openai` / `gemini` / `relay`; leave empty to disable image generation) and model name |
 | `SystemPrompt` | System prompt; leave empty for the built-in one |
 | `ComposePrompt` | Prompt for Compose (Writing Tools "Compose"); leave empty for the built-in one |
@@ -78,7 +81,7 @@ These arguments can also be changed in the [settings panel](#settings-panel); it
 
 - **The API key must be a developer-platform API key.** Web subscription logins for Claude or ChatGPT do not work.
 - Default model names are only references; change them to names your account can use.
-- The three built-in presets always add one parameter to conversation requests: Grok `grok-4.3` through `grok-4.7` get `reasoning_effort: "low"` (the default strength takes ten-plus seconds or longer); DeepSeek gets `thinking: {"type": "disabled"}` (thinking is on by default, and requests with tools must return all historical thinking content or they get a 400; turning it off behaves like the original `deepseek-chat`); GPT with the default `gpt-6-luna` gets `reasoning_effort: "none"` (in Chat Completions, this is the only way GPT-6 models can use tools). To control parameters yourself, use a custom provider's "Extra request body arguments".
+- Two built-in presets always add one parameter to conversation requests: Grok (via the Responses API) `grok-4.3` through `grok-4.7` get `reasoning: {"effort": "low"}` (the default strength takes ten-plus seconds or longer); DeepSeek gets `thinking: {"type": "disabled"}` (thinking is on by default, and requests with tools must return all historical thinking content or they get a 400; turning it off behaves like the original `deepseek-chat`). Built-in ChatGPT now uses the Responses API directly and no longer needs the Chat Completions `reasoning_effort: "none"` workaround. To control parameters yourself, use a custom provider's "Extra request body arguments".
 - Do not use English double quotes in module argument text. Characters such as `& = % +` are safe. (Writing system prompts in the settings panel has no such restriction.)
 - Relay URLs should end at `/v1`; if only a domain is given, `/v1` is appended automatically. A complete endpoint URL also works.
 - If the relay is self-hosted and does not need a key, `RelayKey` can be empty.
@@ -161,12 +164,12 @@ Only enabled when `ImageProvider` is set. Flow:
 | `relay` | Must set `ImageModel` | `RelayKey`; URL uses `RelayURL` |
 
 - Gemini image generation uses native `:generateContent` and requires a paid key. The Imagen series has been discontinued; setting it shows a message directly.
-- Image editing (img2img, background swap, style transfer): when photos are attached in Siri (or in a follow-up of a photo session) and the user asks to edit them, up to 4 photos from the latest photo message are sent to the image API. Supported on **Gemini** (native `:generateContent` with `inlineData`), **ChatGPT** (`api.openai.com` JSON `/images/edits`), and **Grok** (`api.x.ai` JSON `/images/edits`); unsupported relays return a clear error message.
-- If a custom provider or relay URL is `generativelanguage.googleapis.com`, image generation also uses Gemini's native API; other URLs use OpenAI-style `/images/generations`.
+- Iterative image editing (img2img, background swap, style transfer): when photos are attached in Siri (or in a follow-up of a photo or image-generation session) and the user asks to edit them, up to 4 photos from the latest photo message—or the previously generated local image—are sent to the image API. Supported on **Gemini** (native `:generateContent` with `inlineData`), **ChatGPT** (`api.openai.com` JSON `/images/edits`), and **Grok** (`api.x.ai` JSON `/images/edits`); relays cannot edit: an edit request gets a clear error message, while a question that only has photos attached is still drawn from the text as before.
+- If a custom provider or relay URL is `generativelanguage.googleapis.com`, image generation also uses Gemini's native API; other URLs use OpenAI-style `/images/generations` (models starting with `gpt-image` automatically request JPEG to avoid large images exceeding local storage limits; if the upstream rejects the parameter with 400, the module retries once without it).
 - The conversation model must support tool calling (official APIs of these providers do; for relays it depends on the model behind them). If unsupported, the script removes tools and tries again; then it can only chat, not generate images.
-- GPT models such as `gpt-6.2-sol` cannot use tools in Chat Completions. To generate images, use the default `gpt-6-luna`, or choose OpenAI Responses format in a custom provider.
+- Built-in ChatGPT uses the OpenAI Responses API directly, so models such as `gpt-6-luna` and `gpt-6.2-sol` can use image generation and web search directly; when using `gpt-6.2-sol` through a relay or custom provider, choose OpenAI Responses format.
 - Claude and DeepSeek cannot generate images themselves; you can chat with them and use another provider for images.
-- DeepSeek with [Web Search](#web-search) enabled cannot generate images.
+- DeepSeek, built-in Gemini (native Google Search), or Gemini called through a Claude-format interface cannot generate images while [Web Search](#web-search) is enabled; built-in ChatGPT / Grok (Responses format) and Claude models can use both together.
 - Up to 5 recent images are kept locally (about 18 MB total), and each image must be under 9 MB.
 - Image generation is slower than chat; set `Timeout` to 60 seconds or more. Chat and image generation share this time budget; generation plus download must fit within it.
 - To let Surge intercept image requests, the module adds `yabuli-sh-prod.oss-cn-shanghai.aliyuncs.com` to MITM hostnames. Real Qwen image paths are different and are not intercepted.
@@ -177,15 +180,16 @@ Not supported, and no need: Qwen itself cannot generate video. Captured answers 
 
 ## Web Search
 
-Off by default. Set `WebSearch` to `1`, or turn on "Web search" on the "Model" page in the settings panel, and Siri conversation will search the web first when needed before answering.
+Off by default. Set `WebSearch` to `1`, or turn on "Web search" on the "Model" page in the settings panel, and Siri conversation, Visual Intelligence, and the panel's "Test connection" will search the web first when needed before answering.
 
-- Only DeepSeek's `deepseek-flash` works. Other models, providers, and custom providers have no effect even if set.
-- Requests include two additional DeepSeek tools, `deepseek_web_search` and `deepseek_read_url`. Search and page reading are done by DeepSeek's servers, and the model decides whether to search.
-- Source cards are appended below the answer. The module converts DeepSeek's citations (`message.annotations`) into Qwen's `url_citation`: duplicate URLs are kept once, only http(s) links are accepted, up to 20 entries.
-- Thinking stays off. According to DeepSeek's docs, disabling thinking gives normal web search with citations.
-- Cannot generate images when enabled. DeepSeek's error message says other tools cannot be used with web search tools, so requests contain only web search tools and no `generate_image`; the built-in prompt also switches to a no-image version. Turning web search off restores image generation.
-- Only used for Siri conversation; Writing Tools and Visual Intelligence do not search.
-- If DeepSeek rejects the web search tools, the module removes the tools and resends once; that answer is not web-searched, and the log explains this.
+- Supported configurations:
+  - **OpenAI / Grok Responses format** (built-in ChatGPT, built-in Grok, relay set to `responses`, or a custom provider set to OpenAI Responses): automatically includes `{"type": "web_search"}`, and can be used together with image generation.
+  - **Native Gemini format** (built-in Gemini via `:generateContent`): automatically includes `{"google_search": {}}`; image generation is paused while enabled due to upstream tool restrictions.
+  - **Claude format** (built-in Claude, relay set to `anthropic`, or a custom provider set to Claude format): automatically includes `web_search_20250305`. Claude models can use both web search and image generation; if Gemini is called in Claude format through a compatible relay (mapped to Google Search), image generation is paused to satisfy upstream limits.
+  - **DeepSeek's `deepseek-flash`**: includes the two tools `deepseek_web_search` and `deepseek_read_url`, with thinking disabled; image generation is unavailable when enabled (see [Known Limitations](#known-limitations) for why).
+- Source cards are appended below the answer. The module converts each provider's citations (`message.annotations`, Responses `annotations`, xAI top-level `citations`, Gemini `groundingMetadata.groundingChunks`, Anthropic `citations`, and `web_search_tool_result`) into Qwen's `url_citation`: duplicate URLs are kept once, only http(s) links are accepted, up to 20 entries.
+- Used for Siri conversation, Visual Intelligence (and panel tests); Writing Tools does not search.
+- When the upstream rejects tools, the module drops them step by step and retries: if both web search and image generation are on, it first drops only web search (image generation stays; that answer is not web-searched), and only drops everything if still rejected (chat only). This also handles admins disabling web search on Claude, with an explanation in the log.
 - Follow-ups carry only the answer text; web pages read in the previous round are not included.
 - Search is slower than normal answers; increase `Timeout` if it does not finish.
 
@@ -199,6 +203,8 @@ Siri's settings page shows the Qwen account (normally a phone number). The modul
 `AccountText` supports `{provider}`, `{model}`, and `{balance}`. Parts are separated by " · "; if a part contains an empty placeholder, that whole part is hidden. For example, without a balance, `{model} · {balance}` shows only the model name.
 
 Balance is currently supported only for DeepSeek (`GET /user/balance`). Results are cached for 5 minutes; if lookup fails, the previous value is kept, so the settings page is not slowed down. Other providers have no public balance API and show only the model name. To add another provider, add an entry in `src/balance.mjs`.
+
+The account name changes only when iOS fetches the account info. If you are already logged in, log in again once to see it; after that the settings page does not follow balance changes, so check the settings panel for the latest balance.
 
 If the name is too long, the settings page may truncate it; shorten `AccountText`.
 
@@ -219,7 +225,7 @@ If the name is too long, the settings page may truncate it; shorten `AccountText
 
 The camera's "Visual Intelligence" (point at something and ask what it is) also uses Qwen. It sends to the same address as Siri, with User-Agent `VisualIntelligence` and `response_configuration_group_id` = `siri.visualIntelligenceCamera`; the user message contains only a photo, no text. It expects the same JSON as Siri conversation (`content`, `suggestions`, `summary`).
 
-- **Prompt**: if the model can see images, it uses Visual Intelligence's own prompt (built-in: first say what is mainly in the image, read and translate visible text into Chinese, concise, no small talk, say so if unclear). To change it, use `VisionPrompt` or "Visual Intelligence prompt" in the settings panel. No tools, no image generation.
+- **Prompt**: if the model can see images, it uses Visual Intelligence's own prompt (built-in: first say what is mainly in the image, read and translate visible text into Chinese, concise, no small talk, say so if unclear). To change it, use `VisionPrompt` or "Visual Intelligence prompt" in the settings panel. No image generation; when [Web Search](#web-search) is enabled and supported, it searches the web and attaches source cards, falling back to plain vision if upstream rejects tools.
 - **Model must support vision**: Grok, Claude, GPT, Gemini, DeepSeek, and relays are assumed to support vision by default. The exception is DeepSeek `deepseek-v4-pro`: official docs say it does not support images, so it is treated as no-vision (`deepseek-flash` works).
 - **If the model cannot see images**, it is not called (it would only make things up); the answer explains this and gives two options: switch to a model that supports vision, or disable Visual Intelligence in "Takeover" so it goes to Qwen.
 - **Follow-up**: a follow-up request contains only the new sentence; the photo is included from stored history, see [Follow-up Questions](#follow-up-questions).
@@ -256,7 +262,7 @@ This uses Qwen's "Feedback & Complaints" page entry (`oauth2-open.qianwen.com/ga
 | Page | Content |
 | --- | --- |
 | Overview | Top: current provider, model, and status (key, balance, account name on settings page, image generation, last test), with "Test connection". Below: "Data" (success rate, requests, balance, average time), "Takeover status" (whether the four request types are on), "Recent requests" (last 8: feature, time, duration, characters, model; failures include reason; passed-through requests are marked "Passed through") |
-| Model | "Chat model": provider (built-in, custom, and last item "Add provider"), model, key; relays also show URL and format; custom providers also show name, format, URL, and collapsed advanced options, see [Custom Providers](#custom-providers). Tapping "Choose" next to the model fetches the provider's model list; search and tap to fill. "Web search": appears only for DeepSeek; a switch, see [Web Search](#web-search). "Test connection": asks a short question and shows answer and duration using unsaved settings above, so you can try before saving. "Image generation": provider, model; "Generate a test image" shows the result in the panel (same size/format checks as Siri) |
+| Model | "Chat model": provider (built-in, custom, and last item "Add provider"), model, key; relays also show URL and format; custom providers also show name, format, URL, and collapsed advanced options, see [Custom Providers](#custom-providers). Tapping "Choose" next to the model fetches the provider's model list; search and tap to fill. "Web search": appears only when the provider or interface format supports it (Responses, Claude format, and DeepSeek); a switch, see [Web Search](#web-search). "Test connection": asks a short question and shows answer and duration using unsaved settings above, so you can try before saving. "Image generation": provider, model; "Generate a test image" shows the result in the panel (same size/format checks as Siri) |
 | Prompts | Three prompts: Siri conversation, Writing Tools, Visual Intelligence. Collapsed, showing only "Built-in" or "Custom"; expand to view and edit. Choosing custom pre-fills the built-in content for editing; the Writing Tools output format requirement is appended automatically |
 | Takeover | Four switches: Visual Intelligence, Writing Tools, Siri conversation, settings-page account name; each explains how it is identified, what it does, and what on/off means, see [Takeover Switches](#takeover-switches) |
 | Settings | "Appearance": theme (glass / minimal), with explanatory text below. "General": max wait, max answer length, request policy, account name format, log level. "Maintenance": clear statistics; restore module arguments (custom providers kept). "About": version, runtime location |
@@ -344,7 +350,7 @@ So on every conversation request, the script appends the phone's local time to t
 
 - The lunar date is calculated from the system's Chinese calendar; if unsupported, it is simply omitted, never faked with the Gregorian date.
 - Your own `SystemPrompt` also gets this line appended.
-- The model still does not know live information such as weather, news, or your location. DeepSeek can enable [Web Search](#web-search).
+- The model still does not know live information such as weather, news, or your location. Supported interfaces can enable [Web Search](#web-search).
 
 ## Output Style
 
@@ -355,11 +361,11 @@ The built-in system prompt also asks the model not to use emoji in answers. To c
 ## Known Limitations
 
 - **The answer appears only after the model finishes writing.** Surge scripts can only return the entire response at once, with no streaming text. For long text, use a fast model and increase `Timeout`.
-- **No file or emergency-call tools; web search only for DeepSeek.** Tool declarations in Siri requests are ignored. See [Web Search](#web-search); otherwise the model may invent answers to questions needing live data such as weather or news.
-- **Web search has not been verified with a real key.** Requests and responses follow DeepSeek's official docs; Siri source-card event names and fields come from [@shine1973](https://github.com/shine1973)'s commit and have not been compared with real Qwen responses. Image generation is disabled when enabled because the docs' error message says other tools cannot be used with web search tools; whether both can be sent together has not been tested.
-- **Text answers have been verified on real devices** (Siri on iOS 27.3 displays them correctly; tested on both Surge and Loon). Follow-up syntax and Gemini image generation syntax were tested by [@Rabbit-Spec](https://github.com/Rabbit-Spec) on iOS and Mac. Other image generation (whether Siri can fetch an image from a local address) and the settings-page account name have not been verified on a real device.
+- **No file or emergency-call tools; web search must be enabled manually.** Tool declarations in Siri requests are ignored. See [Web Search](#web-search); when it is off or the interface does not support it, the model may invent answers to questions needing live data such as weather or news.
+- **With DeepSeek, enabling web search turns image generation off.** With thinking disabled, the API does not accept web tools together with client tools such as image generation ([@TFOjojo](https://github.com/TFOjojo) tested this with a real key and got a 400); with thinking enabled they can be sent together, but web search becomes a slower "deep thinking search" and follow-up turns must pass the earlier reasoning back, so the module does not do this; see [Development](DEVELOPMENT.en.md) for details. Web search itself was tested with a real key by [@find-deer-by-dust](https://github.com/find-deer-by-dust) and works. Web search in Responses and Claude formats was tested by [@flipped0119](https://github.com/flipped0119) on their own relay and works. Siri source-card event names and fields come from [@shine1973](https://github.com/shine1973)'s commit and have not been compared with real Qwen responses.
+- **Text answers have been verified on real devices** (Siri on iOS 27.3 displays them correctly; tested on both Surge and Loon). Follow-up syntax and Gemini image generation syntax were tested by [@Rabbit-Spec](https://github.com/Rabbit-Spec) on iOS and Mac. Image generation and the settings-page account name were tested by [@find-deer-by-dust](https://github.com/find-deer-by-dust) on Shadowrocket and work.
 - **Quantumult X and Stash scripts have not been used on a real device.** Quantumult X remote rewrite import was tested by [@macdaox](https://github.com/macdaox) on a real device and worked; config syntax follows official docs, and scripts ran in simulated environments. Not verified: Quantumult X "pass through" and storing large images, Stash tile opening the panel, and Stash override arguments (form display and whether `${args.name|json}` is substituted in scripts' `argument`: official docs only show scheduled-script examples).
-- **Shadowrocket scripts have not been used on a real device.** Shadowrocket has no official module documentation; syntax follows official changelogs (WebView engine supported since 2.2.78) and the configuration [@lijedi](https://github.com/lijedi) got working on a real device; scripts ran in a simulated environment. Not verified: whether the full script set runs in Shadowrocket's WebView engine, the settings panel page, image generation (the changelog's "script returns binary response early" fix is in 2.2.83 beta; earlier versions may not work), and `Policy` (util sends it as `X-Surge-Proxy` header; whether Shadowrocket recognizes it is unknown).
+- **Shadowrocket has no official module documentation.** Syntax follows official changelogs (WebView engine supported since 2.2.78) and the configuration [@lijedi](https://github.com/lijedi) got working on a real device. [@find-deer-by-dust](https://github.com/find-deer-by-dust) tested on 2.2.93 and iOS 27.3: Siri conversation, Writing Tools, Visual Intelligence, the settings-page account name, image generation, and custom prompts were all taken over, and DeepSeek balance and web search work. Image generation requires the script to return a binary response early; the changelog lists this fix in 2.2.83 beta, so earlier versions may not work. `Policy` has not been verified: util sends it as the `X-Surge-Proxy` header, and whether Shadowrocket recognizes it is unknown.
 - **On Quantumult X, the model should finish within 10 seconds.** The official sample config says `$task.fetch` defaults to a 10-second timeout with no documented way to increase it, so increasing `Timeout` may not help. This comes from official docs and was not measured on a real device. Slow models and image generation may be cut off with "cannot connect to model service"; choose a fast model or lower "max answer length".
 - **Compose has not been used on a real device.** Request and response formats follow real captures (responses have automated tests and sample comparisons), but output formatting relies on prompts, not API JSON mode; models follow it differently. If not followed, it falls back to the default three suggestions.
 - **Visual Intelligence has been used on a real device with iOS 27.3**; first recognition and follow-up both displayed. Request and response formats follow real captures (responses have automated tests); including photos in follow-ups was changed according to captures and has not been retested on a real device. Whether it can see images depends on the chosen model; real "source" annotation events are not simulated.

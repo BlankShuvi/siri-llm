@@ -16,10 +16,10 @@ import { createSurge } from "./test/surge-env.mjs";
  *
  * 环境变量：
  *   E2E_PROVIDER      对话用哪一家（默认 grok）；E2E_KEY 密钥；E2E_MODEL 模型名（可选）
- *   E2E_URL、E2E_FORMAT   仅 relay：地址和格式（openai / anthropic）
+ *   E2E_URL、E2E_FORMAT   仅 relay：地址和格式（openai / responses / anthropic）
  *   E2E_IMAGE_PROVIDER    画图用哪一家（grok / openai / gemini / relay），不设就不画图；E2E_IMAGE_MODEL 模型名（可选）
  *   E2E_IMAGE_KEY         画图那一家的密钥；和对话是同一家时可以不设
- *   E2E_WEB_SEARCH        设成 1 打开联网搜索（只有 DeepSeek 的 deepseek-flash 支持），会列出回答附带的来源
+ *   E2E_WEB_SEARCH        设成 1 打开联网搜索（支持的接口见 docs/USAGE.md），会列出回答附带的来源
  *
  * 会依次演示：问一句话 → 模块里「账号信息」脚本显示什么名字 → 面板点一下刷新后的样子；
  * 生成了图片的话，还会用「本地图片」脚本把图取回来存到临时目录。

@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { surge } from "./surge-global.mjs";
 import { bytesToBase64 } from "../src/bytes.mjs";
 import { IMAGE_HOST, IMAGE_PATH } from "../src/constants.mjs";
-import { MAX_EDIT_IMAGES, MAX_IMAGE_BYTES, buildImageRequest, generateImage, inspectImage, parseImageResponse, publishImage, sourceImages } from "../src/image.mjs";
+import { MAX_EDIT_IMAGES, MAX_IMAGE_BYTES, buildImageRequest, canEditImages, generateImage, inspectImage, parseImageResponse, publishImage, sourceImages } from "../src/image.mjs";
 import { loadImage } from "../src/state.mjs";
 import { fakeJpeg, fakePng, reply, startFakeProvider, startUpstream, stubHttp } from "./helpers.mjs";
 
@@ -103,6 +103,38 @@ test("generateImage：上游直接给 base64", async t => {
 	assert.equal(up.requests[0].url, "/v1/images/generations");
 	assert.deepEqual(up.requests[0].body, { model: "img-1", prompt: "a penguin", b: 1 });
 	assert.equal(surge.calls[0].policy, "代理组");
+});
+
+test("generateImage：默认带的参数（optionalExtra）被上游拒收时，去掉它再请求一次，和没有这个默认值时的请求一样", async t => {
+	const png = fakePng(640, 480, 50);
+	const up = await startFakeProvider({ image: req => ("output_format" in req.body ? { status: 400, body: { error: { message: "Unknown parameter: 'output_format'." } } } : { body: { data: [{ b64_json: bytesToBase64(png) }] } }) });
+	t.after(() => up.close());
+	surge.reset();
+	const image = { ...imageCfg(`${up.url}/v1`, { output_format: "jpeg", b: 1 }), optionalExtra: ["output_format"] };
+	const bytes = await generateImage(image, "a penguin", { timeout: 5 });
+	assert.deepEqual([...bytes], [...png]);
+	assert.deepEqual(
+		up.requests.map(req => req.body),
+		[
+			{ model: "img-1", prompt: "a penguin", output_format: "jpeg", b: 1 },
+			{ model: "img-1", prompt: "a penguin", b: 1 },
+		],
+	);
+});
+
+test("generateImage：只有默认参数被拒才重试；预设自带的参数、401、重试后还是失败都不多做事，报的是最后一次的原因", async t => {
+	const up = await startFakeProvider({ image: req => (req.headers.authorization === "Bearer bad" ? { status: 401, body: { error: { message: "bad key" } } } : { status: 400, body: { error: { message: "blocked by policy" } } }) });
+	t.after(() => up.close());
+	surge.reset();
+	const preset = imageCfg(`${up.url}/v1`, { output_format: "jpeg" });
+	const soft = { ...preset, optionalExtra: ["output_format"] };
+	await assert.rejects(generateImage(preset, "p", { timeout: 5 }), /上游返回 400：blocked by policy/);
+	assert.equal(up.requests.length, 1, "没标成可去掉的参数，不重试");
+	await assert.rejects(generateImage({ ...soft, key: "bad" }, "p", { timeout: 5 }), /上游返回 401：bad key/);
+	assert.equal(up.requests.length, 2, "401 不是参数的问题，不重试");
+	await assert.rejects(generateImage(soft, "p", { timeout: 5 }), /上游返回 400：blocked by policy/);
+	assert.equal(up.requests.length, 4, "400 重试了一次，还是失败就报出来");
+	assert.ok(!("output_format" in up.requests[3].body));
 });
 
 test("generateImage：Google 地址发原生的 :generateContent（不是 /images/generations），从 inlineData 取出图片字节", async t => {
@@ -266,6 +298,27 @@ test("sourceImages：只取最近一条带照片的消息且上限 4 张", () =>
 		["DATA1", "DATA2", "DATA3", "DATA4"],
 	);
 	assert.deepEqual(sourceImages([{ role: "user", parts: [{ type: "text", text: "没图" }] }]), []);
+
+	// 本地生成图引用（image_ref）：按 id 从本地存储读回；已被淘汰的引用跳过并继续往前找
+	surge.reset();
+	const published = publishImage(fakeJpeg(320, 240));
+	assert.match(published.id, /^[0-9a-f]{32}$/);
+	assert.equal(published.mime, "image/jpeg");
+	const withRef = [
+		{ role: "user", parts: [img(0), { type: "text", text: "旧图" }] },
+		{ role: "assistant", parts: [{ type: "text", text: "画好了" }, { type: "image_ref", id: published.id, mime: published.mime }] },
+		{ role: "user", parts: [{ type: "text", text: "给刚才画的图加墨镜" }] },
+	];
+	const resolved = sourceImages(withRef);
+	assert.equal(resolved.length, 1);
+	assert.equal(resolved[0].mime, "image/jpeg");
+	assert.ok(resolved[0].data.length > 0);
+
+	const evicted = [
+		{ role: "user", parts: [img(9), { type: "text", text: "原始照" }] },
+		{ role: "assistant", parts: [{ type: "text", text: "过期图" }, { type: "image_ref", id: "00000000000000000000000000000000", mime: "image/jpeg" }] },
+	];
+	assert.deepEqual(sourceImages(evicted), [{ mime: "image/jpeg", data: "DATA9" }]);
 });
 
 test("buildImageRequest（改图）：Gemini 带 inlineData，OpenAI / Grok 走 JSON 版 /images/edits，普通中转直接报错", () => {
@@ -307,4 +360,38 @@ test("buildImageRequest（改图）：Gemini 带 inlineData，OpenAI / Grok 走 
 	for (const baseURL of ["https://relay.example.com/v1", "https://api.openai.com.evil.test/v1", "https://api.x.ai.evil.test/v1", "http://api.openai.com/v1"]) {
 		assert.throws(() => buildImageRequest(imageCfg(baseURL), "edit", [photo1]), /当前绘图服务商不支持改图/, baseURL);
 	}
+});
+
+test("canEditImages：只有 Gemini、ChatGPT、Grok 的官方地址能改图，和 buildImageRequest 的分支一致", () => {
+	const photo = { mime: "image/jpeg", data: "QUJD" };
+	const urls = [`${GOOGLE}/v1beta`, "https://api.openai.com/v1", "https://api.x.ai/v1", "https://relay.example.com/v1", "https://api.openai.com.evil.test/v1", "http://api.openai.com/v1"];
+	assert.deepEqual(
+		urls.map(baseURL => canEditImages({ baseURL })),
+		[true, true, true, false, false, false],
+	);
+	for (const baseURL of urls) {
+		const build = () => buildImageRequest(imageCfg(baseURL), "edit", [photo]);
+		if (canEditImages({ baseURL })) assert.doesNotThrow(build, baseURL);
+		else assert.throws(build, /当前绘图服务商不支持改图/, baseURL);
+	}
+});
+
+test("generateImage（改图）：默认参数被拒、去掉重试时，原图照旧带上", async t => {
+	const up = await startFakeProvider({ other: req => ("output_format" in req.body ? { status: 400, body: { error: { message: "Unknown parameter: output_format" } } } : { body: { data: [{ b64_json: bytesToBase64(fakePng(64, 64, 500)) }] } }) });
+	t.after(() => {
+		surge.route = url => url;
+		return up.close();
+	});
+	surge.reset();
+	surge.route = url => url.replace("https://api.openai.com", up.url);
+	const image = { ...imageCfg("https://api.openai.com/v1", { output_format: "jpeg" }), model: "gpt-image-1", optionalExtra: ["output_format"] };
+	const bytes = await generateImage(image, "add sunglasses", { timeout: 5, images: [{ mime: "image/jpeg", data: "QUJD" }] });
+	assert.ok(bytes.length > 0);
+	const sent = up.requests.filter(r => r.url.endsWith("/images/edits"));
+	assert.equal(sent.length, 2, "第一次带默认参数被拒，第二次去掉它");
+	assert.deepEqual(
+		sent.map(r => r.body.images),
+		[[{ image_url: "data:image/jpeg;base64,QUJD" }], [{ image_url: "data:image/jpeg;base64,QUJD" }]],
+	);
+	assert.ok("output_format" in sent[0].body && !("output_format" in sent[1].body));
 });

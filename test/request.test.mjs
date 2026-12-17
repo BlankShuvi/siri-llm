@@ -8,7 +8,7 @@ import { IMAGE_HOST, IMAGE_PATH, SIRI_HOST } from "../src/constants.mjs";
 import { MAX_IMAGE_BYTES } from "../src/image.mjs";
 import { run } from "../src/main.mjs";
 import { run as serveImage } from "../src/serve-image.mjs";
-import { DEEPSEEK_WEB_TOOLS } from "../src/providers.mjs";
+import { DEEPSEEK_WEB_TOOLS, GEMINI_WEB_TOOLS, RESPONSES_WEB_TOOLS } from "../src/providers.mjs";
 import { IMAGE_GONE, IMAGE_NOTICE, SIRI_VISION_MODEL_ID } from "../src/siri.mjs";
 import { DEFAULT_VISION_PROMPT, noVisionText } from "../src/vision.mjs";
 import { AGENTS, argString, composeBody, fakeJpeg, fakePng, joinDeltas, parseFrames, reply, siriBody, startFakeProvider, startUpstream, visionBody } from "./helpers.mjs";
@@ -69,16 +69,21 @@ test("中转（OpenAI 格式）：请求正确、回答被包成 Siri 事件、�
 	assert.deepEqual([saved.last.ok, saved.last.kind, saved.last.provider, saved.last.model, saved.last.chars], [true, "text", "relay", "m-1", 6]);
 });
 
-test("官方服务商按预设地址请求：Grok", async t => {
-	const up = await startUpstream((_, res) => reply(res, openaiReply("来自 Grok")));
-	t.after(() => up.close());
+test("官方服务商按预设地址请求：Grok（Responses API，带 reasoning.effort 与联网工具）", async t => {
+	const up = await startUpstream((_, res) => reply(res, responsesText("来自 Grok")));
+	t.after(() => {
+		surge.route = url => url;
+		return up.close();
+	});
 	surge.reset();
 	surge.route = url => url.replace("https://api.x.ai", up.url);
-	const { json } = await trigger({ args: { Provider: "grok", GrokKey: "xai-9", GrokModel: "grok-test" } });
+	const { json } = await trigger({ args: { Provider: "grok", GrokKey: "xai-9", GrokModel: "grok-4.7", WebSearch: "1" } });
 	assert.equal(json.content, "来自 Grok");
-	assert.equal(up.requests[0].url, "/v1/chat/completions");
+	assert.equal(up.requests[0].url, "/v1/responses");
 	assert.equal(up.requests[0].headers.authorization, "Bearer xai-9");
-	assert.equal(up.requests[0].body.model, "grok-test");
+	assert.equal(up.requests[0].body.model, "grok-4.7");
+	assert.deepEqual(up.requests[0].body.reasoning, { effort: "low" });
+	assert.deepEqual(up.requests[0].body.tools, RESPONSES_WEB_TOOLS);
 });
 
 test("官方服务商按预设地址请求：Claude（x-api-key，不带 Authorization）", async t => {
@@ -116,23 +121,30 @@ test("看图：deepseek-flash 和 Gemini 收到图片，deepseek-v4-pro 收到�
 
 	surge.route = url => url.replace("https://generativelanguage.googleapis.com", up.url);
 	await trigger({ body, args: { Provider: "gemini", GeminiKey: "AIza-g" } });
-	assert.equal(up.requests[2].url, "/v1beta/openai/chat/completions");
-	assert.equal(up.requests[2].body.model, "gemini-3.5-flash-lite");
-	assert.deepEqual(up.requests[2].body.messages[1].content[0], image);
+	assert.equal(up.requests[2].url, "/v1beta/models/gemini-3.5-flash-lite:generateContent");
+	assert.equal(up.requests[2].headers["x-goog-api-key"], "AIza-g");
+	assert.deepEqual(up.requests[2].body.contents[0].parts[0], { inlineData: { mimeType: "image/jpeg", data: "QUJDRA==" } });
 });
 
-test("GPT：默认的 gpt-6-luna 带 reasoning_effort none 和画图工具；换成 gpt-6.2-sol 就不带 none", async t => {
-	const up = await startUpstream((_, res) => reply(res, openaiReply("ok")));
-	t.after(() => up.close());
+test("GPT：内置官方 OpenAI 走 Responses API，gpt-6-luna 与 gpt-6.2-sol 均支持画图和联网", async t => {
+	const up = await startUpstream((_, res) => reply(res, responsesText("ok")));
+	t.after(() => {
+		surge.route = url => url;
+		return up.close();
+	});
 	surge.reset();
 	surge.route = url => url.replace("https://api.openai.com", up.url);
-	const args = { Provider: "openai", OpenAIKey: "sk-o", ImageProvider: "openai" };
+	const args = { Provider: "openai", OpenAIKey: "sk-o", ImageProvider: "openai", WebSearch: "1" };
 
 	await trigger({ args });
-	assert.deepEqual([up.requests[0].body.model, up.requests[0].body.reasoning_effort, up.requests[0].body.tools?.length], ["gpt-6-luna", "none", 1]);
+	assert.equal(up.requests[0].url, "/v1/responses");
+	assert.equal(up.requests[0].body.model, "gpt-6-luna");
+	assert.equal("reasoning_effort" in up.requests[0].body, false);
+	assert.deepEqual(toolNames(up.requests[0].body), ["generate_image", "web_search"]);
 
 	await trigger({ args: { ...args, OpenAIModel: "gpt-6.2-sol" } });
-	assert.deepEqual([up.requests[1].body.model, up.requests[1].body.reasoning_effort], ["gpt-6.2-sol", undefined]);
+	assert.equal(up.requests[1].body.model, "gpt-6.2-sol");
+	assert.deepEqual(toolNames(up.requests[1].body), ["generate_image", "web_search"]);
 });
 
 test("配置没填好：不发请求，把原因分行显示在 Siri 里，并记为失败", async () => {
@@ -483,6 +495,49 @@ test("改图：Siri 带照片提问、以及追问改图都会把原图发给 Ge
 	assert.deepEqual(freshDraw.body.contents[0].parts, [{ text: "a brand new penguin" }]);
 });
 
+test("连续改图：画一张新图后追问改图，自动从本地图片存储读回上一轮生成图，连续多轮都基于最新生成图且不把 image_ref 发给对话模型", async t => {
+	const firstImg = fakeJpeg(640, 480);
+	const secondImg = fakePng(512, 512, 300);
+	const thirdImg = fakeJpeg(800, 600);
+	const draws = [
+		{ mime: "image/jpeg", data: bytesToBase64(firstImg) },
+		{ mime: "image/png", data: bytesToBase64(secondImg) },
+		{ mime: "image/jpeg", data: bytesToBase64(thirdImg) },
+	];
+	let step = 0;
+	const calls = [
+		{ prompt: "an orange cat", caption: "画好了一只橘猫" },
+		{ prompt: "put sunglasses on the cat", caption: "已给橘猫戴上墨镜", use_input_images: true },
+		{ prompt: "change background to snowy mountains", caption: "已把背景换成雪山" },
+	];
+	const up = await startFakeProvider({
+		chat: () => ({ body: toolCall(calls[step++]) }),
+		other: () => ({ body: { candidates: [{ content: { parts: [{ inlineData: { mimeType: draws[step - 1].mime, data: draws[step - 1].data } }] } }] } }),
+	});
+	t.after(toGoogle(up));
+	surge.reset();
+
+	// 1. 第一轮纯文生图
+	const turn1 = await trigger({ body: ask("画一只橘猫"), args: geminiDrawArgs(up) });
+	const sid = turn1.frames.find(f => f.event === "session.created").data["session.created"].id;
+	const c1 = turn1.frames.find(f => f.event === "session.response.choices[].done").data["session.response.choices[].done"].choice.id;
+	const genReqs = () => up.requests.filter(r => r.url.includes(":generateContent"));
+	assert.deepEqual(genReqs()[0].body.contents[0].parts, [{ text: "an orange cat" }]);
+
+	// 2. 第二轮追问改图：自动读回第一轮生成的图（firstImg），且对话模型只看到文字历史，没收到 image_ref
+	const turn2 = await trigger({ url: `https://${SIRI_HOST}/v1/sessions/${sid}/responses`, body: followUp("给它戴上墨镜", c1), args: geminiDrawArgs(up) });
+	assert.equal(turn2.json.content, "已给橘猫戴上墨镜");
+	assert.deepEqual(genReqs()[1].body.contents[0].parts, [{ inlineData: { mimeType: "image/jpeg", data: draws[0].data } }, { text: "put sunglasses on the cat" }]);
+	const chat2 = up.requests.filter(r => r.url.endsWith("/chat/completions"))[1];
+	assert.equal(chat2.body.messages[2].content, "画好了一只橘猫", "发给对话模型的 assistant 消息不含 image_ref");
+
+	// 3. 第三轮继续改图（即使模型省略 use_input_images）：基于第二轮生成的图（secondImg），而非第一轮
+	const c2 = turn2.frames.find(f => f.event === "session.response.choices[].done").data["session.response.choices[].done"].choice.id;
+	const turn3 = await trigger({ url: `https://${SIRI_HOST}/v1/sessions/${sid}/responses`, body: followUp("把背景换成雪山", c2), args: geminiDrawArgs(up) });
+	assert.equal(turn3.json.content, "已把背景换成雪山");
+	assert.deepEqual(genReqs()[2].body.contents[0].parts, [{ inlineData: { mimeType: "image/png", data: draws[1].data } }, { text: "change background to snowy mountains" }]);
+});
+
 test("改图失败：普通中转绘图服务商不支持改图时，在 Siri 里清晰提示原因", async t => {
 	const up = await startFakeProvider({
 		chat: () => ({ body: toolCall({ prompt: "change background", caption: "已改图", use_input_images: true }) }),
@@ -493,6 +548,46 @@ test("改图失败：普通中转绘图服务商不支持改图时，在 Siri �
 	assert.match(json.content, /^画图失败\n绘图：中转 · img-1\n原因：当前绘图服务商不支持改图/);
 	assert.ok(!frames.some(f => f.event.includes("image_generator")));
 	assert.deepEqual([state().last.ok, state().last.kind, state().fail], [false, "image", 1]);
+});
+
+test("改图：带照片提问但模型没要求改图，绘图服务商又不能改图时，照旧按文字画图", async t => {
+	const up = await startFakeProvider({
+		chat: () => ({ body: toolCall({ prompt: "a cute cat", caption: "画好了" }) }),
+		image: () => ({ body: { data: [{ b64_json: bytesToBase64(fakePng(64, 64, 500)) }] } }),
+	});
+	t.after(() => up.close());
+	surge.reset();
+	const { json, frames } = await trigger({ body: siriBody([IMG, { type: "text", text: "帮我画一只可爱的猫" }]), args: drawArgs(up) });
+	assert.equal(json.content, "画好了");
+	assert.deepEqual(up.requests.find(r => r.url.endsWith("/images/generations")).body, { model: "img-1", prompt: "a cute cat" });
+	assert.ok(frames.some(f => f.event.endsWith("image_generator_call.completed")));
+});
+
+test("改图：OpenAI、Grok 官方绘图走 JSON 版 /images/edits，原图带在请求里，Siri 照样收到图片", async t => {
+	const photo = "data:image/jpeg;base64,QUJDRA==";
+	const cases = [
+		{ host: "https://api.openai.com", args: { ImageProvider: "openai", OpenAIKey: "sk-o" }, auth: "Bearer sk-o", source: { images: [{ image_url: photo }], output_format: "jpeg" } },
+		{ host: "https://api.x.ai", args: { ImageProvider: "grok", GrokKey: "xai-g" }, auth: "Bearer xai-g", source: { image: { url: photo, type: "image_url" } } },
+	];
+	for (const { host, args, auth, source } of cases) {
+		const up = await startFakeProvider({
+			chat: () => ({ body: toolCall({ prompt: "add sunglasses", caption: "已加上墨镜" }) }),
+			other: () => ({ body: { data: [{ b64_json: bytesToBase64(fakePng(64, 64, 500)) }] } }),
+		});
+		t.after(() => {
+			surge.route = url => url;
+			return up.close();
+		});
+		surge.reset();
+		surge.route = url => url.replace(host, up.url);
+		const { json, frames } = await trigger({ body: siriBody([IMG, { type: "text", text: "给图里的人加上墨镜" }]), args: relayArgs(up, { RelayModel: "chat-1", ...args }) });
+		const edit = up.requests.find(r => r.url.includes("/images/"));
+		assert.equal(edit.url, "/v1/images/edits", host);
+		assert.equal(edit.headers.authorization, auth, host);
+		assert.deepEqual(edit.body, { model: edit.body.model, prompt: "add sunglasses", ...source }, host);
+		assert.equal(json.content, "已加上墨镜", host);
+		assert.ok(frames.some(f => f.event.endsWith("image_generator_call.completed")), host);
+	}
 });
 
 test("画图失败：Gemini 只回了文字（没出图）时，原因里带着模型说的话", async t => {
@@ -1147,9 +1242,10 @@ test("联网搜索（DeepSeek）打开时不画图：配了绘图也只带联网
 	expectSystem(up.requests[1].body.messages[0].content, defaultSystemPrompt(true));
 });
 
-test("联网工具只给 Siri 对话：其他型号、写作工具、视觉智能都不带；DeepSeek 不收 tools 时退回普通对话", async t => {
+test("联网工具给 Siri 对话和视觉智能（写作工具不带）；不支持的型号不带；上游拒收 tools 时自动降级重试", async t => {
 	const up = await startUpstream((req, res) => {
 		if (req.body.tools && JSON.stringify(req.body.messages).includes("拒收测试")) return reply(res, { error: { message: "Unsupported parameter: tools" } }, 400);
+		if (req.body.tools && Array.isArray(req.body.messages[1].content)) return reply(res, WEB_ANSWER);
 		return reply(res, openaiReply(req.body.messages[1].content.includes?.("写") ? COMPOSED : "正常回答"));
 	});
 	t.after(async () => {
@@ -1166,11 +1262,111 @@ test("联网工具只给 Siri 对话：其他型号、写作工具、视觉智�
 	await trigger({ args, body: writeAsk("写个请假条") });
 	assert.equal("tools" in up.requests[1].body, false, "写作工具不联网");
 
-	await trigger({ args, headers: { "user-agent": AGENTS.vision }, body: visionBody([IMG]) });
-	assert.equal("tools" in up.requests[2].body, false, "视觉智能不联网");
+	const vision = await trigger({ args, headers: { "user-agent": AGENTS.vision }, body: visionBody([IMG]) });
+	assert.deepEqual(up.requests[2].body.tools, DEEPSEEK_WEB_TOOLS, "视觉智能开启联网后带联网工具");
+	assert.deepEqual(citationsIn(vision.frames), [{ index: 0, title: "Web Tools | DeepSeek", url: "https://api-docs.deepseek.com/guides/web_tools/" }]);
 
 	const fallback = await trigger({ args, body: ask("拒收测试") });
 	assert.equal(fallback.json.content, "正常回答");
 	assert.deepEqual(up.requests[3].body.tools, DEEPSEEK_WEB_TOOLS);
 	assert.equal("tools" in up.requests[4].body, false, "重试时去掉了联网工具");
+});
+
+test("视觉智能联网降级 + 官方 Gemini / Grok 联网搜索与来源卡片", async t => {
+	const up = await startUpstream((req, res) => {
+		if (req.url.includes(":generateContent")) {
+			if (req.body.tools && JSON.stringify(req.body.contents).includes("拒收")) return reply(res, { error: { message: "google_search is not supported" } }, 400);
+			return reply(res, {
+				candidates: [
+					{
+						content: { parts: [{ text: "这是一款新款耳机，官网售价 1999 元。" }] },
+						finishReason: "STOP",
+						groundingMetadata: { groundingChunks: [{ web: { uri: "https://shop.example/earbuds", title: "官方商店" } }] },
+					},
+				],
+			});
+		}
+		return reply(res, {
+			output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Grok 实时结果" }] }],
+			citations: ["https://news.example/live"],
+		});
+	});
+	t.after(async () => {
+		surge.route = url => url;
+		await up.close();
+	});
+	surge.reset();
+	surge.route = url => url.replace("https://generativelanguage.googleapis.com", up.url).replace("https://api.x.ai", up.url);
+
+	// 1. Gemini 官方视觉智能联网：带 google_search 并返回来源卡片
+	const gemVision = await trigger({ args: { Provider: "gemini", GeminiKey: "AIza-1", WebSearch: "1" }, headers: { "user-agent": AGENTS.vision }, body: visionBody([IMG]) });
+	assert.equal(up.requests[0].url, "/v1beta/models/gemini-3.5-flash-lite:generateContent");
+	assert.deepEqual(up.requests[0].body.tools, GEMINI_WEB_TOOLS);
+	assert.deepEqual(citationsIn(gemVision.frames), [{ index: 0, title: "官方商店", url: "https://shop.example/earbuds" }]);
+
+	// 2. 视觉智能上游拒收 google_search 时自动退回不联网重发
+	const gemFallback = await trigger({ args: { Provider: "gemini", GeminiKey: "AIza-1", WebSearch: "1" }, headers: { "user-agent": AGENTS.vision }, body: visionBody([IMG, { type: "text", text: "拒收" }]) });
+	assert.equal(gemFallback.json.content, "这是一款新款耳机，官网售价 1999 元。");
+	assert.equal("tools" in up.requests[2].body, false, "退回后去掉了 google_search");
+
+	// 3. Grok 官方联网搜索：走 Responses API，提取顶层 citations
+	const grokWeb = await trigger({ args: { Provider: "grok", GrokKey: "xai-1", WebSearch: "1" }, body: ask("今天科技新闻") });
+	assert.equal(grokWeb.json.content, "Grok 实时结果");
+	assert.deepEqual(up.requests[3].body.tools, RESPONSES_WEB_TOOLS);
+	assert.deepEqual(citationsIn(grokWeb.frames), [{ index: 0, title: "https://news.example/live", url: "https://news.example/live" }]);
+});
+
+// ---------- 联网搜索（Responses / Claude）和画图并存 ----------
+
+const responsesToolCall = args => ({ output: [{ type: "function_call", call_id: "call_1", name: "generate_image", arguments: JSON.stringify(args) }] });
+const responsesText = text => ({ output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text }] }] });
+/** 请求里带了哪些工具：自己的工具看名字，服务商执行的工具看类型 */
+const toolNames = body => (body.tools ?? []).map(tool => (tool.type && tool.type !== "function" ? tool.type : tool.name));
+
+test("联网搜索（Responses）和画图并存：上游不收联网工具时，先只去掉它，画图照旧", async t => {
+	const up = await startFakeProvider({
+		chat: req => {
+			const names = toolNames(req.body);
+			if (names.includes("web_search")) return { status: 400, body: { error: { message: "Unsupported tool type: web_search" } } };
+			return { body: names.includes("generate_image") ? responsesToolCall(PENGUIN) : responsesText("只能聊天") };
+		},
+		image: () => ({ body: { data: [{ b64_json: bytesToBase64(fakePng(800, 600, 4000)) }] } }),
+	});
+	t.after(() => up.close());
+	surge.reset();
+	const { frames } = await trigger({ args: drawArgs(up, { RelayFormat: "responses", WebSearch: "1" }), body: ask("嘿Siri让千问画一只小企鹅") });
+	assert.deepEqual(
+		up.requests.filter(req => req.url.endsWith("/responses")).map(req => toolNames(req.body)),
+		[["generate_image", "web_search"], ["generate_image"]],
+	);
+	assert.ok(imageUrlOf(frames).startsWith(`https://${IMAGE_HOST}${IMAGE_PATH}`), "联网工具被拒之后，画图还是画出来了");
+});
+
+test("联网搜索（Responses）和画图并存：上游连画图工具也不收时，再退一步，只聊天", async t => {
+	const up = await startFakeProvider({ chat: req => (req.body.tools ? { status: 400, body: { error: { message: "tools are not supported" } } } : { body: responsesText("只能聊天") }) });
+	t.after(() => up.close());
+	surge.reset();
+	const { json } = await trigger({ args: drawArgs(up, { RelayFormat: "responses", WebSearch: "1" }) });
+	assert.equal(json.content, "只能聊天");
+	assert.deepEqual(
+		up.requests.map(req => toolNames(req.body)),
+		[["generate_image", "web_search"], ["generate_image"], []],
+	);
+});
+
+test("联网搜索（Claude）和画图并存：管理员关了联网搜索（400 说 web search is not enabled）时，去掉联网工具重发，画图工具还在", async t => {
+	const up = await startFakeProvider({
+		chat: req =>
+			toolNames(req.body).includes("web_search_20250305")
+				? { status: 400, body: { type: "error", error: { type: "invalid_request_error", message: "Web search is not enabled for this organization." } } }
+				: { body: { content: [{ type: "text", text: "好的" }], stop_reason: "end_turn" } },
+	});
+	t.after(() => up.close());
+	surge.reset();
+	const { json } = await trigger({ args: drawArgs(up, { RelayFormat: "anthropic", WebSearch: "1" }) });
+	assert.equal(json.content, "好的");
+	assert.deepEqual(
+		up.requests.map(req => toolNames(req.body)),
+		[["generate_image", "web_search_20250305"], ["generate_image"]],
+	);
 });

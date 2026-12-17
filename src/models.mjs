@@ -23,6 +23,7 @@ export const isChatModel = id => !NOT_CHAT.test(id);
  */
 export function buildModelsRequest(source) {
 	const root = apiRoot(source.baseURL);
+	if (source.format === "gemini") return { url: `${root.replace(/\/openai$/i, "")}/models?pageSize=1000`, headers: requestHeaders(source) };
 	return {
 		url: source.format === "anthropic" ? `${root}/models?limit=1000` : `${root}/models`,
 		headers: requestHeaders(source),

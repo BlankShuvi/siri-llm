@@ -3,7 +3,7 @@ import { base64ToBytes, bytesToBase64, describeImage, randomHex } from "./bytes.
 import { IMAGE_HOST, IMAGE_PATH, USER_AGENT } from "./constants.mjs";
 import { headerOf } from "./headers.mjs";
 import { UpstreamError, endpoint, errorMessage, failureText, fetchWithRetry, mergeHeaders, notJsonError } from "./llm.mjs";
-import { CHUNK_CHARS, MAX_CHUNKS, saveImage } from "./state.mjs";
+import { CHUNK_CHARS, MAX_CHUNKS, loadImage, saveImage } from "./state.mjs";
 import { GEMINI_ROOT, isGeminiURL, isOpenAIURL, isXAIURL } from "./urls.mjs";
 
 /** 图片原文件的大小上限：最多 MAX_CHUNKS 块，每块 CHUNK_CHARS 个 base64 字符（3 字节变 4 个字符） */
@@ -16,29 +16,40 @@ const megabytes = size => (Math.ceil(size / 1e5) / 10).toFixed(1);
 const dataUrl = ({ mime, data }) => `data:${mime};base64,${data}`;
 
 /**
- * 取对话里最近一条带照片的消息中的所有照片（最多 MAX_EDIT_IMAGES 张），用于基于原图改图。
+ * 取对话里最近一条带照片（或已生成图片引用）的消息中的图片（最多 MAX_EDIT_IMAGES 张），用于基于原图或上一轮生成图改图。
+ * 图片引用按 id 从本地存储读回；已被淘汰的引用跳过，继续往前找。
  * @param {{role:string,parts:object[]}[]} messages 内部消息
  * @returns {{mime:string,data:string}[]} 参考照片列表；没有时为空数组
  */
 export function sourceImages(messages) {
-	const found = messages.findLast(message => message.parts.some(part => part.type === "image"));
-	if (!found) return [];
-	return found.parts
-		.filter(part => part.type === "image")
-		.slice(0, MAX_EDIT_IMAGES)
-		.map(({ mime, data }) => ({ mime, data }));
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const resolved = [];
+		for (const part of messages[index].parts) {
+			if (resolved.length >= MAX_EDIT_IMAGES) break;
+			if (part.type === "image") resolved.push({ mime: part.mime, data: part.data });
+			else if (part.type === "image_ref") {
+				const stored = loadImage(part.id);
+				if (stored?.b64) resolved.push({ mime: stored.mime || part.mime, data: stored.b64 });
+			}
+		}
+		if (resolved.length > 0) return resolved;
+	}
+	return [];
 }
+
+/** 这个绘图服务商能不能基于原图改图（Gemini、ChatGPT、Grok 的官方地址），要和 buildImageRequest 里的分支一致 */
+export const canEditImages = ({ baseURL }) => isGeminiURL(baseURL) || isOpenAIURL(baseURL) || isXAIURL(baseURL);
 
 /** 让对话模型决定「要不要画图/改图、怎么画」的工具。模型调用它，脚本再去请求画图或改图接口 */
 export const IMAGE_TOOL = {
 	name: "generate_image",
-	description: "根据用户的要求生成新图片，或基于对话里用户发来的照片进行修改、重绘、换背景、转风格。只在用户明确要求画图、生成图片、修图、改图、换一张图（包括换头像、壁纸）时调用。",
+	description: "根据用户的要求生成新图片，或基于对话里用户发来的照片或之前生成的图片进行修改、重绘、换背景、转风格。只在用户明确要求画图、生成图片、修图、改图、换一张图（包括换头像、壁纸）时调用。",
 	parameters: {
 		type: "object",
 		properties: {
 			prompt: { type: "string", description: "给绘图模型的详细描述，用英文写：主体、风格、构图、光线、色调；如果是修改原图，明确写出要保留和修改的部分。" },
 			caption: { type: "string", description: "用用户的语言写一两句话，向用户说明画了或改了什么。" },
-			use_input_images: { type: "boolean", description: "是否基于对话里用户发来的照片修改或参考。改图、修图、换背景、换风格时设为 true；画全新无关的图时设为 false。" },
+			use_input_images: { type: "boolean", description: "是否基于对话里最近的照片或之前生成的图片修改或参考。改图、修图、换背景、换风格、调整刚画的图时设为 true；画全新无关的图时设为 false。" },
 		},
 		required: ["prompt", "caption"],
 	},
@@ -163,7 +174,26 @@ async function downloadImage(url, { timeout, policy }) {
 }
 
 /**
- * 调用画图或改图接口，拿到图片字节。
+ * 请求画图或改图接口，读出结果（图片内容或网址）。
+ * @param {object} image resolveConfig 里的 image 配置
+ * @param {string} prompt 画图或改图用的描述
+ * @param {{timeout:number,policy?:string,images?:{mime:string,data:string}[]}} options 请求能用多少秒、请求策略，以及可选的参考照片
+ * @returns {Promise<{b64?:string,url?:string}>} 图片的 base64 内容或下载网址
+ * @throws {UpstreamError} 请求失败、不支持改图、返回里没有图片时
+ */
+async function requestImage(image, prompt, { timeout, policy, images = [] }) {
+	const request = buildImageRequest(image, prompt, images);
+	let response;
+	try {
+		response = await fetchWithRetry({ ...request, method: "POST", timeout, ...(policy && { policy }) });
+	} catch (error) {
+		throw new UpstreamError(`连不上画图服务：${failureText(error)}`);
+	}
+	return parseImageResponse(response.status, typeof response.body === "string" ? response.body : "", headerOf(response.headers, "content-type"));
+}
+
+/**
+ * 调用画图或改图接口，拿到图片字节。默认带的参数（optionalExtra）上游不认、回 400 / 422 时，去掉它再请求一次，和没有这个默认值时的请求一样。
  * @param {object} image resolveConfig 里的 image 配置（ok 为 true 的那种）
  * @param {string} prompt 画图或改图用的描述
  * @param {{timeout:number,policy?:string,images?:{mime:string,data:string}[]}} options 生成加下载一共能用多少秒、请求策略，以及可选的参考照片
@@ -172,14 +202,15 @@ async function downloadImage(url, { timeout, policy }) {
  */
 export async function generateImage(image, prompt, { timeout, policy, images = [] }) {
 	const started = Date.now();
-	const request = buildImageRequest(image, prompt, images);
-	let response;
+	let result;
 	try {
-		response = await fetchWithRetry({ ...request, method: "POST", timeout, ...(policy && { policy }) });
+		result = await requestImage(image, prompt, { timeout, policy, images });
 	} catch (error) {
-		throw new UpstreamError(`连不上画图服务：${failureText(error)}`);
+		const optional = (image.optionalExtra ?? []).filter(key => key in image.extra);
+		if (optional.length === 0 || ![400, 422].includes(error.status)) throw error;
+		const extra = Object.fromEntries(Object.entries(image.extra).filter(([key]) => !optional.includes(key)));
+		result = await requestImage({ ...image, extra }, prompt, { timeout: Math.max(1, secondsLeft(started, timeout)), policy, images });
 	}
-	const result = parseImageResponse(response.status, typeof response.body === "string" ? response.body : "", headerOf(response.headers, "content-type"));
 	// 下载只能用生成剩下的时间，两段加起来不能超过总时限
 	const left = Math.max(1, secondsLeft(started, timeout));
 	const bytes = result.b64 ? base64ToBytes(result.b64) : await downloadImage(result.url, { timeout: left, policy });
@@ -204,12 +235,12 @@ export function inspectImage(bytes) {
  * 把图片存进 Surge 本地存储，并给出让 Siri 来取的地址。
  * 这个地址在千问图片所在的主机名下，会被模块里的图片脚本拦下并直接返回存好的图片，不会真的访问外网。
  * @param {Uint8Array} bytes 图片字节
- * @returns {{url:string,width:number,height:number}} 本地图片地址和图片尺寸
+ * @returns {{id:string,mime:string,url:string,width:number,height:number}} 图片编号、格式、本地图片地址和图片尺寸
  * @throws {UpstreamError} 图片太大或格式不支持时
  */
 export function publishImage(bytes) {
 	const info = inspectImage(bytes);
 	const id = randomHex(32);
 	saveImage({ id, mime: info.mime, b64: bytesToBase64(bytes) });
-	return { url: `https://${IMAGE_HOST}${IMAGE_PATH}${id}.${info.ext}`, width: info.width, height: info.height };
+	return { id, mime: info.mime, url: `https://${IMAGE_HOST}${IMAGE_PATH}${id}.${info.ext}`, width: info.width, height: info.height };
 }
