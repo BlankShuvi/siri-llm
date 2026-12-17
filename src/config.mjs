@@ -206,7 +206,7 @@ function resolveBuiltin(name, text) {
  * 把参数整理成一份可直接用的配置。
  * @param {Record<string, string>} args parseArgument 的结果（再加上设置面板里保存的）
  * @returns {object} 成功时 { ok: true, provider, label, format, baseURL, key, model, vision, site, maxTokensField, thirdParty, maxTokens, timeout, policy, system, composePrompt, visionPrompt, image, accountText }，
- *   自定义服务商还可能有 apiVersion（Azure）、userAgent、headers、body；打开联网搜索且当前协议/模型支持时还有 serverTools（与画图互斥时 image 为 null）；
+ *   自定义服务商还可能有 apiVersion（Azure）、userAgent、headers、body；打开联网搜索且当前协议/模型支持时还有 serverTools（不能与画图工具同请求共存时另带 toolsExclusive: true，由对话按意图自动切换）；
  *   失败时 { ok: false, error, provider?, label?, model? }（面板和 Siri 里直接显示 error）
  */
 export function resolveConfig(args) {
@@ -219,11 +219,11 @@ export function resolveConfig(args) {
 	if (!base.ok) return base;
 
 	const search = text("WebSearch") === "1" ? resolveServerTools(base) : null;
-	const image = search?.exclusive ? null : resolveImage(args);
+	const image = resolveImage(args);
 	const maxTokens = Number.parseInt(text("MaxTokens"), 10);
 	return {
 		...base,
-		...(search && { serverTools: search.tools }),
+		...(search && { serverTools: search.tools, ...(search.exclusive && { toolsExclusive: true }) }),
 		maxTokens: maxTokens > 0 ? maxTokens : undefined,
 		timeout: Math.min(TIMEOUT.max, Math.max(TIMEOUT.min, Number.parseInt(text("Timeout"), 10) || TIMEOUT.default)),
 		policy: text("Policy") || undefined,
