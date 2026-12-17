@@ -103,13 +103,16 @@ test("resolveConfig：DeepSeek 只有 deepseek-v4-pro 不能识图（按型号�
 	assert.deepEqual([vision(), vision("deepseek-flash"), vision("deepseek-v4-flash"), vision("deepseek-v4-pro"), vision("DeepSeek-V4-Pro")], [true, true, true, false, false]);
 });
 
-test("resolveConfig：预设里固定带的请求参数（Grok Responses 降推理强度、DeepSeek 关思考）；别的模型和别的服务商没有", () => {
+test("resolveConfig：预设里固定带的请求参数（Grok Responses 降推理强度、Gemini 3/4 非 lite 降思考强度、DeepSeek 关思考）；别的模型和别的服务商没有", () => {
 	const pick = (provider, key, model) => resolveConfig({ Provider: provider, [key]: "k", ...(model && { [key.replace("Key", "Model")]: model }) }).body;
 	assert.deepEqual(pick("deepseek", "DeepSeekKey"), { thinking: { type: "disabled" } });
 	assert.deepEqual(pick("deepseek", "DeepSeekKey", "deepseek-v4-pro"), { thinking: { type: "disabled" } });
 	const low = { reasoning: { effort: "low" } };
 	assert.deepEqual([pick("grok", "GrokKey"), pick("grok", "GrokKey", "grok-4.3"), pick("grok", "GrokKey", "grok-4.5")], [low, low, low]);
 	for (const model of ["grok-4.20-0309-non-reasoning", "grok-4.20-0309-reasoning", "grok-3", "grok-4.70"]) assert.equal(pick("grok", "GrokKey", model), undefined, model);
+	const gemLow = { generationConfig: { thinkingConfig: { thinkingLevel: "LOW" } } };
+	for (const model of ["gemini-4-neon", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-pro", "models/gemini-4-neon"]) assert.deepEqual(pick("gemini", "GeminiKey", model), gemLow, model);
+	for (const model of ["gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash", "gemini-3.1-flash-image", "gemma-3-27b-it"]) assert.equal(pick("gemini", "GeminiKey", model), undefined, model);
 	for (const [provider, key] of [
 		["claude", "ClaudeKey"],
 		["openai", "OpenAIKey"],

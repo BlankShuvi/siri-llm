@@ -224,16 +224,17 @@ export function buildRequest(cfg, system, messages, { maxTokens = cfg.maxTokens,
 		return finish(endpoint(cfg.baseURL, "/messages"), body);
 	}
 	if (cfg.format === "gemini") {
+		const { generationConfig, ...restBody } = cfg.body ?? {};
 		const body = {
 			systemInstruction: { parts: [{ text: system }] },
 			contents: messages.map(m => ({ role: m.role === "assistant" ? "model" : "user", parts: modelParts(m.parts).map(geminiPart) })),
 		};
-		if (maxTokens) body.generationConfig = { maxOutputTokens: maxTokens };
+		if (maxTokens || generationConfig) body.generationConfig = { ...(maxTokens && { maxOutputTokens: maxTokens }), ...generationConfig };
 		const geminiTools = [];
 		if (tools?.length) geminiTools.push({ functionDeclarations: tools.map(t => ({ name: t.name, description: t.description, parameters: geminiSchema(t.parameters) })) });
 		if (serverTools?.length) geminiTools.push(...serverTools);
 		if (geminiTools.length > 0) body.tools = geminiTools;
-		return finish(geminiEndpoint(cfg.baseURL, cfg.model), body);
+		return { url: geminiEndpoint(cfg.baseURL, cfg.model), headers, body: JSON.stringify({ ...body, ...restBody }) };
 	}
 	if (cfg.format === "responses") {
 		// store: false —— 不让服务商替你保存这次对话

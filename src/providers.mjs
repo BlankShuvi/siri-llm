@@ -77,6 +77,8 @@ export const PROVIDERS = {
 		baseURL: GEMINI_ROOT,
 		model: "gemini-3.5-flash-lite",
 		vision: true,
+		// Gemini 3 / 4 非 lite 型号默认思考强度为 medium / high，非流式下易触发 Siri 与视觉智能超时；flash-lite 默认 minimal 不改
+		body: model => (/^(?:models\/)?gemini-[34](?:\.\d+)?-(?!.*(?:lite|image|tts|live))/i.test(model) ? { generationConfig: { thinkingConfig: { thinkingLevel: "LOW" } } } : {}),
 		site: "https://gemini.google.com",
 		image: { model: "gemini-nano-banana-3" },
 	},

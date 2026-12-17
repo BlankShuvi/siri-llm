@@ -73,6 +73,12 @@ test("buildRequest（OpenAI / Responses / Gemini 格式）：有图片、回答�
 		],
 		generationConfig: { maxOutputTokens: 300 },
 	});
+	// Gemini 4（如 gemini-4-neon）自带 thinkingConfig 时，与 maxOutputTokens 合并而非互相覆盖
+	const gemNeon = resolveConfig({ Provider: "gemini", GeminiKey: "AIza-1", GeminiModel: "gemini-4-neon", MaxTokens: "300" });
+	assert.deepEqual(JSON.parse(buildRequest(gemNeon, "系统", messages).body).generationConfig, {
+		maxOutputTokens: 300,
+		thinkingConfig: { thinkingLevel: "LOW" },
+	});
 });
 
 test("buildRequest：中转可以不带密钥（不发 Authorization）", () => {
