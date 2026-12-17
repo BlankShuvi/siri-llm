@@ -163,7 +163,7 @@ function resolveCustomImage(args, id) {
 /**
  * 只整理绘图配置，不要求对话配置完整。设置面板单独测试绘图、列出绘图模型时用。
  * @param {Record<string, string>} args 参数
- * @returns {ReturnType<typeof resolveImage>} null 表示没开画图（resolveConfig(args).image 在联网搜索打开时也是 null，这里不管联网）
+ * @returns {ReturnType<typeof resolveImage>} null 表示没开画图
  */
 export const resolveImageConfig = args => resolveImage(args);
 
@@ -212,7 +212,7 @@ function resolveBuiltin(name, text) {
  * 把参数整理成一份可直接用的配置。
  * @param {Record<string, string>} args parseArgument 的结果（再加上设置面板里保存的）
  * @returns {object} 成功时 { ok: true, provider, label, format, baseURL, key, model, vision, site, maxTokensField, thirdParty, maxTokens, timeout, policy, system, composePrompt, visionPrompt, image, accountText }，
- *   自定义服务商还可能有 apiVersion（Azure）、userAgent、headers、body；打开联网搜索且当前协议/模型支持时还有 serverTools（不能与画图工具同请求共存时另带 toolsExclusive: true，由对话按意图自动切换）；
+ *   自定义服务商还可能有 apiVersion（Azure）、userAgent、headers、body；打开联网搜索且当前协议/模型支持时还有 serverTools（不能与画图工具同请求共存时另带 toolsExclusive: true，由模型在首轮工具调用中自动切换）；
  *   失败时 { ok: false, error, provider?, label?, model? }（面板和 Siri 里直接显示 error）
  */
 export function resolveConfig(args) {

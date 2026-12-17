@@ -3,7 +3,7 @@ import { BLANK_REFINEMENTS, composeSystem, splitCompose } from "./compose.mjs";
 import { defaultSystemPrompt, resolveConfig } from "./config.mjs";
 import { FEATURE_NAMES, identifyFeature, isEnabled } from "./features.mjs";
 import { headerOf } from "./headers.mjs";
-import { IMAGE_TOOL, canEditImages, generateImage, isDrawIntent, publishImage, sourceImages } from "./image.mjs";
+import { IMAGE_TOOL, canEditImages, generateImage, publishImage, sourceImages } from "./image.mjs";
 import { callModel, imageRejected, toolsRejected } from "./llm.mjs";
 import { complete, log, setLogLevel } from "./log.mjs";
 import { notify } from "./notify.mjs";
@@ -154,8 +154,20 @@ async function see(cfg, messages, started) {
 	}
 }
 
+/** 服务端联网工具与画图工具不能同请求共存时，由模型自主触发联网搜索的轻量路由工具 */
+const SEARCH_TOOL = {
+	name: "search_web",
+	description: "上网搜索最新或实时信息。当用户询问新闻、天气、日期事件、价格、汇率、赛事、近期动态，或任何超出你知识范围、需要联网核实的实时事实时调用，不要靠猜测回答。",
+	parameters: {
+		type: "object",
+		properties: { query: { type: "string", description: "用于联网搜索的关键词" } },
+		required: ["query"],
+	},
+};
+const PROMPT_SEARCH = "用户询问最新新闻、天气、价格、汇率、赛事等实时信息或不确定的事实时，调用 search_web 工具上网搜索。";
+
 /**
- * 处理一次问话：先问模型，如果模型要画图再去画。
+ * 处理一次问话：先问模型，如果模型要画图再去画；当联网与画图不能同请求共存时，由模型在首轮自主选择调用 generate_image 或 search_web，不做硬编码词表校验。
  * @param {object} cfg resolveConfig 的成功结果
  * @param {object[]} messages 内部消息
  * @param {number} started 开始时间（毫秒），用来算还剩多少时间
@@ -167,11 +179,10 @@ async function converse(cfg, messages, started) {
 	const fail = reason => failure(cfg, reason);
 	const canDraw = cfg.image?.ok === true;
 	const split = Boolean(cfg.toolsExclusive && canDraw && cfg.serverTools);
-	const wantDraw = split && isDrawIntent(messages);
-	const tools = canDraw && (!split || wantDraw) ? [IMAGE_TOOL] : undefined;
-	const serverTools = split && wantDraw ? undefined : cfg.serverTools;
-	const system = split && !wantDraw && cfg.system === defaultSystemPrompt(true) ? defaultSystemPrompt(false) : undefined;
-	if (wantDraw) log.info("画图意图：本次暂停联网搜索，改用画图工具");
+	const isDefaultDrawPrompt = cfg.system === defaultSystemPrompt(true);
+	const tools = canDraw ? (split ? [IMAGE_TOOL, SEARCH_TOOL] : [IMAGE_TOOL]) : undefined;
+	const serverTools = split ? undefined : cfg.serverTools;
+	const system = split && isDefaultDrawPrompt ? `${cfg.system}\n${PROMPT_SEARCH}` : undefined;
 
 	let reply;
 	try {
@@ -179,8 +190,17 @@ async function converse(cfg, messages, started) {
 	} catch (error) {
 		return failure(cfg, reasonOf(error), imageHint(error));
 	}
-	const call = reply.toolCalls.find(item => item.name === IMAGE_TOOL.name);
-	if (call) return drawImage(cfg, messages, call, reply.text, left);
+	const drawCall = reply.toolCalls.find(item => item.name === IMAGE_TOOL.name);
+	if (drawCall) return drawImage(cfg, messages, drawCall, reply.text, left);
+	if (split && reply.toolCalls.some(item => item.name === SEARCH_TOOL.name)) {
+		if (left() < MIN_SECONDS) return reply.text.trim() ? { ok: true, kind: "text", text: reply.text.trim() } : fail(`等待时间不够了，请在${PARAMS}里把 Timeout 调大一些。`);
+		log.info("联网意图：本次改用服务端联网搜索");
+		try {
+			reply = await askModel(cfg, input, { serverTools: cfg.serverTools, system: isDefaultDrawPrompt ? defaultSystemPrompt(false) : undefined }, left);
+		} catch (error) {
+			return failure(cfg, reasonOf(error), imageHint(error));
+		}
+	}
 	const text = reply.text.trim();
 	return text ? { ok: true, kind: "text", text, ...(reply.annotations && { annotations: reply.annotations }) } : fail("模型没有返回内容。");
 }
