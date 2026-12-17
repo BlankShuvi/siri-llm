@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { DEFAULT_ACCOUNT_TEXT, IMAGE_PROVIDERS, TIMEOUT, defaultSystemPrompt, maskKey, normalizeRelayURL, parseArgument, resolveConfig, resolveImageConfig } from "../src/config.mjs";
 import { DEFAULT_COMPOSE_PROMPT } from "../src/compose.mjs";
 import { DEFAULT_VISION_PROMPT } from "../src/vision.mjs";
-import { ANTHROPIC_WEB_TOOLS, DEEPSEEK_WEB_TOOLS, RESPONSES_WEB_TOOLS, resolveProviderName } from "../src/providers.mjs";
+import { ANTHROPIC_WEB_TOOLS, DEEPSEEK_WEB_TOOLS, GEMINI_WEB_TOOLS, RESPONSES_WEB_TOOLS, resolveProviderName } from "../src/providers.mjs";
 import { argString } from "./helpers.mjs";
 
 test("parseArgument：值里可以放 & = % + 这些字符，不会被截断", () => {
@@ -72,7 +72,7 @@ test("resolveConfig：默认 Grok，密钥必填，模型名留空用默认值",
 
 	const cfg = resolveConfig({ GrokKey: "xai-123" });
 	assert.equal(cfg.ok, true);
-	assert.deepEqual([cfg.provider, cfg.format, cfg.baseURL, cfg.model, cfg.vision], ["grok", "openai", "https://api.x.ai/v1", "grok-4.7", true]);
+	assert.deepEqual([cfg.provider, cfg.format, cfg.baseURL, cfg.model, cfg.vision], ["grok", "responses", "https://api.x.ai/v1", "grok-4.7", true]);
 	assert.equal(cfg.system, defaultSystemPrompt(false));
 	assert.equal(cfg.timeout, 60);
 	assert.equal(cfg.maxTokens, undefined);
@@ -86,8 +86,8 @@ test("resolveConfig：默认 Grok，密钥必填，模型名留空用默认值",
 test("resolveConfig：每家官方服务商的接口、格式、默认模型、是否识图", () => {
 	const table = {
 		claude: ["anthropic", "https://api.anthropic.com/v1", "claude-sonnet-5-5", true],
-		openai: ["openai", "https://api.openai.com/v1", "gpt-6-luna", true],
-		gemini: ["openai", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.5-flash-lite", true],
+		openai: ["responses", "https://api.openai.com/v1", "gpt-6-luna", true],
+		gemini: ["gemini", "https://generativelanguage.googleapis.com/v1beta", "gemini-3.5-flash-lite", true],
 		deepseek: ["openai", "https://api.deepseek.com/v1", "deepseek-flash", true],
 	};
 	const keys = { claude: "ClaudeKey", openai: "OpenAIKey", gemini: "GeminiKey", deepseek: "DeepSeekKey" };
@@ -103,19 +103,23 @@ test("resolveConfig：DeepSeek 只有 deepseek-v4-pro 不能识图（按型号�
 	assert.deepEqual([vision(), vision("deepseek-flash"), vision("deepseek-v4-flash"), vision("deepseek-v4-pro"), vision("DeepSeek-V4-Pro")], [true, true, true, false, false]);
 });
 
-test("resolveConfig：预设里固定带的请求参数（Grok 降推理强度、DeepSeek 关思考、GPT 默认模型 reasoning_effort none）；别的模型和别的服务商没有", () => {
+test("resolveConfig：预设里固定带的请求参数（Grok Responses 降推理强度、DeepSeek 关思考）；别的模型和别的服务商没有", () => {
 	const pick = (provider, key, model) => resolveConfig({ Provider: provider, [key]: "k", ...(model && { [key.replace("Key", "Model")]: model }) }).body;
 	assert.deepEqual(pick("deepseek", "DeepSeekKey"), { thinking: { type: "disabled" } });
 	assert.deepEqual(pick("deepseek", "DeepSeekKey", "deepseek-v4-pro"), { thinking: { type: "disabled" } });
-	assert.deepEqual(pick("openai", "OpenAIKey"), { reasoning_effort: "none" });
-	assert.equal(pick("openai", "OpenAIKey", "gpt-6.2-sol"), undefined, "gpt-6.2-sol 拒收 none");
-	const low = { reasoning_effort: "low" };
+	const low = { reasoning: { effort: "low" } };
 	assert.deepEqual([pick("grok", "GrokKey"), pick("grok", "GrokKey", "grok-4.3"), pick("grok", "GrokKey", "grok-4.5")], [low, low, low]);
 	for (const model of ["grok-4.20-0309-non-reasoning", "grok-4.20-0309-reasoning", "grok-3", "grok-4.70"]) assert.equal(pick("grok", "GrokKey", model), undefined, model);
-	for (const [provider, key] of [["claude", "ClaudeKey"], ["gemini", "GeminiKey"]]) assert.equal(pick(provider, key), undefined, provider);
+	for (const [provider, key] of [
+		["claude", "ClaudeKey"],
+		["openai", "OpenAIKey"],
+		["gemini", "GeminiKey"],
+	]) {
+		assert.equal(pick(provider, key), undefined, provider);
+	}
 });
 
-test("resolveConfig：WebSearch 只认 1；DeepSeek / Responses / Claude 格式分别带对应搜索工具，与画图的互斥规则正确", () => {
+test("resolveConfig：WebSearch 只认 1；官方五家及 Responses / Claude 中转分别带对应搜索工具，与画图的互斥规则正确", () => {
 	const ds = extra => resolveConfig({ Provider: "deepseek", DeepSeekKey: "k", ...extra });
 	const draw = { ImageProvider: "grok", GrokKey: "g" };
 
@@ -127,17 +131,18 @@ test("resolveConfig：WebSearch 只认 1；DeepSeek / Responses / Claude 格式�
 	assert.deepEqual(ds({ WebSearch: "1", DeepSeekModel: "DeepSeek-Flash" }).serverTools, DEEPSEEK_WEB_TOOLS, "模型名不分大小写");
 
 	for (const model of ["deepseek-v4-pro", "deepseek-chat", "deepseek-flash-x"]) assert.equal(ds({ WebSearch: "1", DeepSeekModel: model }).serverTools, undefined, model);
-	for (const [provider, key] of [
-		["grok", "GrokKey"],
-		["openai", "OpenAIKey"],
-		["gemini", "GeminiKey"],
+
+	// 内置 Grok / OpenAI（Responses）、Claude 支持联网且与画图共存；内置 Gemini（原生）支持联网且与画图互斥
+	for (const [provider, key, tools, canDraw] of [
+		["grok", "GrokKey", RESPONSES_WEB_TOOLS, true],
+		["openai", "OpenAIKey", RESPONSES_WEB_TOOLS, true],
+		["claude", "ClaudeKey", ANTHROPIC_WEB_TOOLS, true],
+		["gemini", "GeminiKey", GEMINI_WEB_TOOLS, false],
 	]) {
-		assert.equal(resolveConfig({ Provider: provider, [key]: "k", WebSearch: "1" }).serverTools, undefined, provider);
+		const cfg = resolveConfig({ Provider: provider, [key]: "k", WebSearch: "1", ...draw });
+		assert.deepEqual(cfg.serverTools, tools, provider);
+		assert.equal(Boolean(cfg.image?.ok), canDraw, provider);
 	}
-	// 内置 Claude 及中转 Claude/Responses 支持联网
-	const claudeOn = resolveConfig({ Provider: "claude", ClaudeKey: "k", WebSearch: "1", ...draw });
-	assert.deepEqual(claudeOn.serverTools, ANTHROPIC_WEB_TOOLS);
-	assert.equal(claudeOn.image.ok, true, "Claude 模型联网与画图可共存");
 
 	assert.equal(resolveConfig({ Provider: "relay", RelayURL: "https://a.com/v1", RelayModel: "m", WebSearch: "1" }).serverTools, undefined);
 	const relayResp = resolveConfig({ Provider: "relay", RelayURL: "https://a.com/v1", RelayFormat: "responses", RelayModel: "gpt-6.2-sol", WebSearch: "1", ImageProvider: "relay", ImageModel: "gpt-image-2" });
@@ -158,8 +163,9 @@ test("resolveConfig：WebSearch 只认 1；DeepSeek / Responses / Claude 格式�
 	assert.equal(resolveImageConfig({ ...draw, Provider: "deepseek", DeepSeekKey: "k", WebSearch: "1" }).ok, true, "resolveImageConfig 不管联网");
 });
 
-test("resolveConfig：Grok 的回答长度用 max_completion_tokens（max_tokens 已弃用）；别家不变", () => {
-	assert.equal(resolveConfig({ GrokKey: "k" }).maxTokensField, "max_completion_tokens");
+test("resolveConfig：Responses 接口由 max_output_tokens 控制长度，不额外指定 maxTokensField", () => {
+	assert.equal(resolveConfig({ GrokKey: "k" }).maxTokensField, undefined);
+	assert.equal(resolveConfig({ Provider: "openai", OpenAIKey: "k" }).maxTokensField, undefined);
 	assert.equal(resolveConfig({ Provider: "deepseek", DeepSeekKey: "k" }).maxTokensField, undefined);
 });
 
@@ -214,7 +220,7 @@ test("画图配置：留空就是不画；各家的默认模型和额外参数�
 	assert.deepEqual(resolveConfig({ ...chat, ImageProvider: "openai", ImageModel: "some-other-image" }).image.extra, {}, "不是 gpt-image 系列就不带 output_format");
 
 	const gemini = resolveConfig({ ...chat, ImageProvider: "gemini" }).image;
-	assert.deepEqual([gemini.baseURL, gemini.key, gemini.model, gemini.extra], ["https://generativelanguage.googleapis.com/v1beta/openai", "m", "gemini-nano-banana-3", {}], "Gemini 画图走原生接口，不再带 OpenAI 风格的参数");
+	assert.deepEqual([gemini.baseURL, gemini.key, gemini.model, gemini.extra], ["https://generativelanguage.googleapis.com/v1beta", "m", "gemini-nano-banana-3", {}], "Gemini 画图走原生接口，不再带 OpenAI 风格的参数");
 	assert.equal(resolveConfig({ ...chat, ImageProvider: "gemini", ImageModel: "gemini-3.1-flash-image" }).image.model, "gemini-3.1-flash-image");
 });
 

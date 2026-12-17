@@ -60,7 +60,9 @@ test("state：服务商清单包含每家的默认模型、能不能画图、能
 		["grok", "claude", "openai", "gemini", "deepseek", "relay"],
 	);
 	const by = id => providers.find(item => item.id === id);
-	assert.deepEqual(by("grok"), { id: "grok", label: "Grok", arg: "Grok", model: "grok-4.7", relay: false, balance: false, image: { model: "grok-imagine-image-2.0" } });
+	assert.deepEqual(by("grok"), { id: "grok", label: "Grok", arg: "Grok", format: "responses", model: "grok-4.7", relay: false, balance: false, image: { model: "grok-imagine-image-2.0" } });
+	assert.equal(by("openai").format, "responses");
+	assert.equal(by("gemini").format, "gemini");
 	assert.equal(by("deepseek").balance, true);
 	assert.equal(by("deepseek").image, null);
 	assert.equal(by("claude").image, null);
@@ -338,6 +340,15 @@ test("models：给绘图列模型时用绘图服务商的地址和密钥（OpenA
 
 	assert.deepEqual(await api("models", { target: "image" }), { ok: false, error: "还没有选绘图的服务商。" });
 	assert.deepEqual(await api("models", { target: "image", values: { ImageProvider: "openai" } }), { ok: false, error: "ChatGPT 的密钥没填，画图要用它。" });
+
+	surge.route = url => url.replace("https://generativelanguage.googleapis.com", up.url);
+	t.after(() => {
+		surge.route = url => url;
+	});
+	const gem = await api("models", { target: "image", values: { ImageProvider: "gemini", GeminiKey: "AIza-img" } });
+	assert.deepEqual(gem.models, ["img-1", "img-2"]);
+	assert.equal(up.requests.at(-1).url, "/v1beta/models?pageSize=1000");
+	assert.equal(up.requests.at(-1).headers["x-goog-api-key"], "AIza-img");
 });
 
 test("models：上游报错时返回原因；策略来自草稿", async t => {

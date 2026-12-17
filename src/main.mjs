@@ -70,16 +70,17 @@ function readRequest(raw, headers) {
  * @param {object[]} input 内部消息
  * @param {object[]|undefined} tools 可以让模型调用的工具
  * @param {() => number} left 还剩多少秒
+ * @param {string} [system] 覆盖系统提示词（视觉智能用自己的）
  * @returns {Promise<{text:string,toolCalls:object[],annotations?:object[]}>} 模型的回答
  */
-async function askModel(cfg, input, tools, left) {
+async function askModel(cfg, input, tools, left, system) {
 	const { serverTools } = cfg;
 	const steps = [{ tools, serverTools }];
 	if (tools && serverTools) steps.push({ tools });
 	if (tools || serverTools) steps.push({});
 	for (const [index, step] of steps.entries()) {
 		try {
-			return await callModel(cfg, input, { ...step, timeout: left() });
+			return await callModel(cfg, input, { ...step, ...(system !== undefined && { system }), timeout: left() });
 		} catch (error) {
 			if (index === steps.length - 1 || !toolsRejected(error) || left() < MIN_SECONDS) throw error;
 			log.warn(steps[index + 1].tools ? "上游不接受联网搜索工具，这次不联网（画图照常）" : "模型或中转不支持工具调用，改用普通对话（不能画图，也不能联网搜索）");
@@ -103,7 +104,8 @@ async function drawImage(cfg, messages, call, replyText, left) {
 	if (!prompt) return fail("模型没有给出画图的描述。");
 	if (left() < MIN_SECONDS) return fail(`等待时间不够了，请在${PARAMS}里把 Timeout 调大一些。`);
 	const hasLatestPhoto = Boolean(messages.at(-1)?.parts.some(part => part.type === "image"));
-	const useInput = call.arguments?.use_input_images === true || (call.arguments?.use_input_images !== false && hasLatestPhoto && canEditImages(cfg.image));
+	const hasPrevGenerated = Boolean(messages.at(-2)?.role === "assistant" && messages.at(-2)?.parts.some(part => part.type === "image_ref"));
+	const useInput = call.arguments?.use_input_images === true || (call.arguments?.use_input_images !== false && (hasLatestPhoto || hasPrevGenerated) && canEditImages(cfg.image));
 	const images = useInput ? sourceImages(messages) : [];
 	if (images.length) log.info(`改图：附带原图 ${images.length} 张`);
 	try {
@@ -133,7 +135,7 @@ async function compose(cfg, messages, started) {
 }
 
 /**
- * 处理视觉智能（相机识图）：用户消息里只有一张照片。模型不能识图时直接说明、不去问模型；能识图就用视觉智能提示词，不带任何工具。
+ * 处理视觉智能（相机识图）：用户消息里只有一张照片。模型不能识图时直接说明、不去问模型；能识图就用视觉智能提示词，开启联网搜索时附带来源卡片（不画图）。
  * @param {object} cfg resolveConfig 的成功结果
  * @param {object[]} messages 内部消息
  * @param {number} started 开始时间（毫秒），用来算还剩多少时间
@@ -141,8 +143,9 @@ async function compose(cfg, messages, started) {
  */
 async function see(cfg, messages, started) {
 	if (!cfg.vision) return { ok: false, kind: "text", text: noVisionText(cfg), error: "当前模型不支持识图" };
+	const left = () => secondsLeft(started, cfg.timeout);
 	try {
-		const reply = await callModel(cfg, messages, { system: cfg.visionPrompt, timeout: secondsLeft(started, cfg.timeout) });
+		const reply = await askModel(cfg, messages, undefined, left, cfg.visionPrompt);
 		const text = reply.text.trim();
 		return text ? { ok: true, kind: "text", text, ...(reply.annotations && { annotations: reply.annotations }) } : failure(cfg, "模型没有返回内容。");
 	} catch (error) {
@@ -241,9 +244,11 @@ export async function run() {
 		log.info(`${outcome.kind === "image" ? "绘图" : ACTION[feature]} ${cfg.label ?? "-"} ${cfg.model ?? "-"} ${outcome.ok ? "成功" : `失败：${outcome.error}`} · ${ms} 毫秒 · ${outcome.text.length} 字`);
 
 		if (outcome.ok) {
-			// 模型看不见照片就不存：存了也用不上，还占着本地存储
+			// 模型看不见照片就不存：存了也用不上，还占着本地存储；生成图只存本地引用，供追问连续改图使用
 			const talk = cfg.vision ? messages : stripImages(messages, IMAGE_GONE);
-			rememberConversation(session.id, [...talk, { role: "assistant", parts: [{ type: "text", text: outcome.text }] }]);
+			const assistantParts = [{ type: "text", text: outcome.text }];
+			if (outcome.kind === "image" && outcome.image?.id) assistantParts.push({ type: "image_ref", id: outcome.image.id, mime: outcome.image.mime });
+			rememberConversation(session.id, [...talk, { role: "assistant", parts: assistantParts }]);
 		}
 
 		const continueUrl = cfg.site || FALLBACK_SITE;

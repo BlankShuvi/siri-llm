@@ -98,7 +98,7 @@ arguments:
   WebSearch:
     type: switch
     title: '[联网] 联网搜索'
-    description: '开启：先上网搜索再回答并附来源卡片；关闭：不联网'
+    description: '开启：Siri 对话和视觉智能先上网搜索再回答并附来源卡片；关闭：不联网'
     default: false
   ImageProvider:
     type: input

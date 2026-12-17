@@ -298,6 +298,27 @@ test("sourceImages：只取最近一条带照片的消息且上限 4 张", () =>
 		["DATA1", "DATA2", "DATA3", "DATA4"],
 	);
 	assert.deepEqual(sourceImages([{ role: "user", parts: [{ type: "text", text: "没图" }] }]), []);
+
+	// 本地生成图引用（image_ref）：按 id 从本地存储读回；已被淘汰的引用跳过并继续往前找
+	surge.reset();
+	const published = publishImage(fakeJpeg(320, 240));
+	assert.match(published.id, /^[0-9a-f]{32}$/);
+	assert.equal(published.mime, "image/jpeg");
+	const withRef = [
+		{ role: "user", parts: [img(0), { type: "text", text: "旧图" }] },
+		{ role: "assistant", parts: [{ type: "text", text: "画好了" }, { type: "image_ref", id: published.id, mime: published.mime }] },
+		{ role: "user", parts: [{ type: "text", text: "给刚才画的图加墨镜" }] },
+	];
+	const resolved = sourceImages(withRef);
+	assert.equal(resolved.length, 1);
+	assert.equal(resolved[0].mime, "image/jpeg");
+	assert.ok(resolved[0].data.length > 0);
+
+	const evicted = [
+		{ role: "user", parts: [img(9), { type: "text", text: "原始照" }] },
+		{ role: "assistant", parts: [{ type: "text", text: "过期图" }, { type: "image_ref", id: "00000000000000000000000000000000", mime: "image/jpeg" }] },
+	];
+	assert.deepEqual(sourceImages(evicted), [{ mime: "image/jpeg", data: "DATA9" }]);
 });
 
 test("buildImageRequest（改图）：Gemini 带 inlineData，OpenAI / Grok 走 JSON 版 /images/edits，普通中转直接报错", () => {

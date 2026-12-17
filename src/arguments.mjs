@@ -34,7 +34,7 @@ export const ARGUMENTS = [
 	{ name: "RelayKey", value: "", desc: ["[中转] 密钥", "自己搭的中转不需要密钥时可以留空。"] },
 	{ name: "RelayModel", value: "", desc: ["[中转] 模型名称", "按中转给的名称填写，必填。"] },
 	{ name: "RelayFormat", value: "openai", options: ["openai", "responses", "anthropic"], desc: ["[中转] 接口格式", "    ├ openai: OpenAI Chat 格式（/chat/completions）", "    ├ responses: OpenAI Responses 格式（/responses，支持 GPT 联网）", "    └ anthropic: Claude 格式（/messages，支持 Claude/Gemini 联网）", "不确定就保持 openai。"] },
-	{ name: "WebSearch", value: "0", options: ON_OFF, desc: ["[联网] 联网搜索", "    ├ 1: 先上网搜索再回答并附来源卡片", "    └ 0: 不联网（默认）", "支持 Responses、Claude 格式（含中转/自定义）以及 DeepSeek deepseek-flash。"] },
+	{ name: "WebSearch", value: "0", options: ON_OFF, desc: ["[联网] 联网搜索", "    ├ 1: Siri 对话和视觉智能先上网搜索再回答并附来源卡片", "    └ 0: 不联网（默认）", "支持内置 Grok / Claude / ChatGPT / Gemini / DeepSeek（deepseek-flash），以及 Responses / Claude 格式的中转与自定义服务商。"] },
 	{
 		name: "ImageProvider",
 		value: "",

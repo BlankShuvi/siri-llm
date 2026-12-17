@@ -37,6 +37,12 @@ test("buildModelsRequest：OpenAI 格式是 GET {前缀}/models；Claude 格式�
 
 	assert.equal(buildModelsRequest({ format: "openai", provider: "relay", baseURL: "https://a.com/v1/chat/completions", key: "" }).url, "https://a.com/v1/models");
 	assert.equal(buildModelsRequest({ format: "anthropic", provider: "relay", baseURL: "https://a.com/v1/messages", key: "k" }).url, "https://a.com/v1/models?limit=1000");
+
+	const gemini = buildModelsRequest({ format: "gemini", provider: "gemini", baseURL: "https://generativelanguage.googleapis.com/v1beta", key: "AIza-1" });
+	assert.equal(gemini.url, "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000");
+	assert.equal(gemini.headers["x-goog-api-key"], "AIza-1");
+	assert.ok(!("Authorization" in gemini.headers));
+	assert.equal(buildModelsRequest({ format: "gemini", provider: "gemini", baseURL: "https://generativelanguage.googleapis.com/v1beta/openai", key: "AIza-1" }).url, "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000");
 });
 
 test("parseModels：OpenAI / Claude 的 { data: [{ id }] }、{ models: [...] }、直接数组、纯文字数组都认", () => {

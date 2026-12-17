@@ -20,13 +20,13 @@ test("endpoint：补路径、去重复斜杠、已经是完整接口就原样用
 });
 
 test("buildRequest（OpenAI 格式）：地址、请求头、没有图片时用字符串、不带 max_tokens 和 tools", () => {
-	const cfg = resolveConfig({ GrokKey: "xai-1", GrokModel: "grok-x" });
-	const req = buildRequest(cfg, "系统", [text("你好"), { role: "assistant", parts: [{ type: "text", text: "嗨" }] }]);
-	assert.equal(req.url, "https://api.x.ai/v1/chat/completions");
-	assert.equal(req.headers.Authorization, "Bearer xai-1");
+	const cfg = relay({ RelayURL: "https://api.example.com/v1", RelayKey: "sk-1", RelayModel: "m-x" });
+	const req = buildRequest(cfg, "系统", [text("你好"), { role: "assistant", parts: [{ type: "text", text: "嗨" }, { type: "image_ref", id: "abc", mime: "image/png" }] }]);
+	assert.equal(req.url, "https://api.example.com/v1/chat/completions");
+	assert.equal(req.headers.Authorization, "Bearer sk-1");
 	assert.equal(req.headers["Content-Type"], "application/json");
 	assert.deepEqual(JSON.parse(req.body), {
-		model: "grok-x",
+		model: "m-x",
 		stream: false,
 		messages: [
 			{ role: "system", content: "系统" },
@@ -36,21 +36,43 @@ test("buildRequest（OpenAI 格式）：地址、请求头、没有图片时用�
 	});
 });
 
-test("buildRequest（OpenAI 格式）：有图片时用 content 数组；max tokens 的字段名因服务商而异", () => {
-	const grok = resolveConfig({ GrokKey: "k", MaxTokens: "300" });
-	const gpt = resolveConfig({ Provider: "openai", OpenAIKey: "k", MaxTokens: "300" });
+test("buildRequest（OpenAI / Responses / Gemini 格式）：有图片、回答长度字段与本地 image_ref 过滤", () => {
 	const deepseek = resolveConfig({ Provider: "deepseek", DeepSeekKey: "k", MaxTokens: "300" });
-	const messages = [{ role: "user", parts: [image, { type: "text", text: "这是什么" }] }];
+	const grok = resolveConfig({ GrokKey: "k", MaxTokens: "300" });
+	const openai = resolveConfig({ Provider: "openai", OpenAIKey: "k", MaxTokens: "300" });
+	const gemini = resolveConfig({ Provider: "gemini", GeminiKey: "AIza-1", MaxTokens: "300" });
+	const messages = [
+		{ role: "user", parts: [image, { type: "text", text: "这是什么" }] },
+		{ role: "assistant", parts: [{ type: "text", text: "画好了" }, { type: "image_ref", id: "ref1", mime: "image/jpeg" }] },
+	];
 	const bodyOf = cfg => JSON.parse(buildRequest(cfg, "s", messages).body);
-	assert.deepEqual(bodyOf(grok).messages[1].content, [
+	assert.deepEqual(bodyOf(deepseek).messages[1].content, [
 		{ type: "image_url", image_url: { url: "data:image/jpeg;base64,QUJD" } },
 		{ type: "text", text: "这是什么" },
 	]);
+	assert.equal(bodyOf(deepseek).messages[2].content, "画好了", "image_ref 不发给上游");
 	assert.equal(bodyOf(deepseek).max_tokens, 300);
-	for (const cfg of [grok, gpt]) {
-		assert.equal(bodyOf(cfg).max_completion_tokens, 300, cfg.provider);
-		assert.ok(!("max_tokens" in bodyOf(cfg)), cfg.provider);
+
+	for (const cfg of [grok, openai]) {
+		const body = bodyOf(cfg);
+		assert.equal(body.max_output_tokens, 300, cfg.provider);
+		assert.deepEqual(body.input[1].content, [{ type: "output_text", text: "画好了" }], cfg.provider);
 	}
+	assert.deepEqual(bodyOf(grok).reasoning, { effort: "low" });
+	assert.equal("reasoning" in bodyOf(openai), false);
+
+	const gemReq = buildRequest(gemini, "系统", messages);
+	assert.equal(gemReq.url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent");
+	assert.equal(gemReq.headers["x-goog-api-key"], "AIza-1");
+	assert.ok(!("Authorization" in gemReq.headers));
+	assert.deepEqual(JSON.parse(gemReq.body), {
+		systemInstruction: { parts: [{ text: "系统" }] },
+		contents: [
+			{ role: "user", parts: [{ inlineData: { mimeType: "image/jpeg", data: "QUJD" } }, { text: "这是什么" }] },
+			{ role: "model", parts: [{ text: "画好了" }] },
+		],
+		generationConfig: { maxOutputTokens: 300 },
+	});
 });
 
 test("buildRequest：中转可以不带密钥（不发 Authorization）", () => {
@@ -80,12 +102,55 @@ test("buildRequest：Claude 格式的中转两种认证头都带", () => {
 	assert.equal(req.headers.Authorization, "Bearer k-1");
 });
 
-test("buildRequest：工具按各家的格式带上（OpenAI 的 function，Claude 的 input_schema）", () => {
-	const openai = JSON.parse(buildRequest(resolveConfig({ GrokKey: "k" }), "s", [text("画只猫")], { tools: [IMAGE_TOOL] }).body);
-	assert.deepEqual(openai.tools, [{ type: "function", function: { name: "generate_image", description: IMAGE_TOOL.description, parameters: IMAGE_TOOL.parameters } }]);
+test("buildRequest：工具按各家的格式带上（OpenAI Chat / Responses / Claude / Gemini 原生）", () => {
+	const chat = JSON.parse(buildRequest(relay({ RelayURL: "https://a.com/v1" }), "s", [text("画只猫")], { tools: [IMAGE_TOOL] }).body);
+	assert.deepEqual(chat.tools, [{ type: "function", function: { name: "generate_image", description: IMAGE_TOOL.description, parameters: IMAGE_TOOL.parameters } }]);
+	const responses = JSON.parse(buildRequest(resolveConfig({ GrokKey: "k" }), "s", [text("画只猫")], { tools: [IMAGE_TOOL], serverTools: [{ type: "web_search" }] }).body);
+	assert.deepEqual(responses.tools, [{ type: "function", name: "generate_image", description: IMAGE_TOOL.description, parameters: IMAGE_TOOL.parameters }, { type: "web_search" }]);
 	const claude = JSON.parse(buildRequest(resolveConfig({ Provider: "claude", ClaudeKey: "k" }), "s", [text("画只猫")], { tools: [IMAGE_TOOL] }).body);
 	assert.deepEqual(claude.tools, [{ name: "generate_image", description: IMAGE_TOOL.description, input_schema: IMAGE_TOOL.parameters }]);
+	const geminiDraw = JSON.parse(buildRequest(resolveConfig({ Provider: "gemini", GeminiKey: "k" }), "s", [text("画只猫")], { tools: [IMAGE_TOOL] }).body);
+	assert.equal(geminiDraw.tools[0].functionDeclarations[0].parameters.type, "OBJECT");
+	assert.equal(geminiDraw.tools[0].functionDeclarations[0].parameters.properties.use_input_images.type, "BOOLEAN");
+	const geminiSearch = JSON.parse(buildRequest(resolveConfig({ Provider: "gemini", GeminiKey: "k" }), "s", [text("今天新闻")], { serverTools: [{ google_search: {} }] }).body);
+	assert.deepEqual(geminiSearch.tools, [{ google_search: {} }]);
 	assert.ok(!("tools" in JSON.parse(buildRequest(resolveConfig({ GrokKey: "k" }), "s", [text("x")], { tools: [] }).body)), "空的工具列表不发");
+});
+
+test("parseResponse：Gemini 原生返回跳过 thought、提取函数调用与 groundingChunks 来源卡片，拦截时报错", () => {
+	const ok = parseResponse(
+		200,
+		JSON.stringify({
+			candidates: [
+				{
+					content: {
+						parts: [
+							{ text: "先思考一下", thought: true },
+							{ text: "今天天气晴朗。" },
+						],
+					},
+					finishReason: "STOP",
+					groundingMetadata: {
+						groundingChunks: [
+							{ web: { uri: "https://weather.example/today", title: "今日天气" } },
+							{ web: { uri: "https://weather.example/today", title: "重复去重" } },
+						],
+					},
+				},
+			],
+		}),
+	);
+	assert.deepEqual(ok, {
+		text: "今天天气晴朗。",
+		toolCalls: [],
+		annotations: [{ type: "url_citation", url_citation: { index: 0, title: "今日天气", url: "https://weather.example/today" } }],
+	});
+
+	const fn = parseResponse(200, JSON.stringify({ candidates: [{ content: { parts: [{ functionCall: { name: "generate_image", args: { prompt: "a cat", caption: "猫" } } }] } }] }));
+	assert.deepEqual(fn.toolCalls, [{ name: "generate_image", arguments: { prompt: "a cat", caption: "猫" } }]);
+
+	assert.throws(() => parseResponse(200, JSON.stringify({ promptFeedback: { blockReason: "SAFETY" } })), /上游拦截了这条请求（SAFETY）/);
+	assert.throws(() => parseResponse(200, JSON.stringify({ candidates: [{ finishReason: "SAFETY" }] })), /上游没有返回内容（SAFETY）/);
 });
 
 test("parseResponse：OpenAI 的各种返回形态", () => {

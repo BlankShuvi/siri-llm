@@ -16,6 +16,7 @@ import { clearSettings, loadArgs, readSettings, saveSettings } from "./settings.
 import { isSettingName, normalizeValues } from "./settings-rules.mjs";
 import { readState, recordTest, resetStats } from "./state.mjs";
 import { testModel } from "./test-model.mjs";
+import { isGeminiURL } from "./urls.mjs";
 import { DEFAULT_VISION_PROMPT } from "./vision.mjs";
 
 /**
@@ -54,10 +55,10 @@ const SECRET_NAMES = new Set(Object.values(PROVIDERS).map(({ arg }) => `${arg}Ke
 
 /**
  * 给前端用的服务商清单。
- * @returns {{id:string,label:string,arg:string,model:string,relay:boolean,balance:boolean,image:{model:string}|null}[]} 服务商
+ * @returns {{id:string,label:string,arg:string,format:string,model:string,relay:boolean,balance:boolean,image:{model:string}|null}[]} 服务商
  */
 const describeProviders = () =>
-	Object.entries(PROVIDERS).map(([id, { label, arg, model, image }]) => ({ id, label, arg, model, relay: id === "relay", balance: supportsBalance({ provider: id }), image: image ? { model: image.model } : null }));
+	Object.entries(PROVIDERS).map(([id, { label, arg, format, model, image }]) => ({ id, label, arg, format, model, relay: id === "relay", balance: supportsBalance({ provider: id }), image: image ? { model: image.model } : null }));
 
 /**
  * 把配置的结果整理成给前端看的一小段（不含密钥）。
@@ -227,8 +228,8 @@ async function models({ values, target }) {
 		const image = resolveImageConfig(args);
 		if (!image) return { ok: false, error: "还没有选绘图的服务商。" };
 		if (!image.ok) return { ok: false, error: plain(image.error) };
-		// 画图接口是 OpenAI 风格的，列模型也用 OpenAI 的写法
-		source = { ...image, format: "openai", ...(args.Policy && { policy: args.Policy }) };
+		// Google 地址走原生 Gemini 模型列表，其余画图接口走 OpenAI 风格
+		source = { ...image, format: isGeminiURL(image.baseURL) ? "gemini" : "openai", ...(args.Policy && { policy: args.Policy }) };
 	} else {
 		source = resolveConfig(args);
 		if (!source.ok) return { ok: false, error: plain(source.error) };

@@ -788,10 +788,13 @@ test("接管：点开关只改草稿（栏里多一项）；再点回去就不�
 	assert.deepEqual(panel.pill(), { text: "部分已关闭", tone: "warn" });
 });
 
-test("联网搜索：只有对话用 DeepSeek 时才有这张卡片；点开关只改草稿，保存后写进设置；打开后绘图卡片提示这时不能画图", async () => {
-	const grok = await openPanel({ args: GROK });
+test("联网搜索：内置 Grok / OpenAI / Gemini / DeepSeek 分别显示对应提示与互斥关系；OpenAI Chat 中转不显示", async () => {
+	const grok = await openPanel({ args: { ...GROK, ImageProvider: "grok" } });
 	grok.go("模型");
-	assert.ok(!grok.titles().includes("联网搜索"), "别家服务商没有联网搜索");
+	assert.ok(grok.titles().includes("联网搜索"), "内置 Grok 走 Responses 显示联网搜索");
+	assert.equal(grok.section("联网搜索").querySelector(".hint").textContent, "使用 Grok 原生 web_search");
+	grok.toggle("联网搜索");
+	assert.deepEqual(grok.activeNote("联网搜索"), ["打开：可与画图同时使用。"]);
 
 	const panel = await openPanel({ args: { Provider: "deepseek", DeepSeekKey: "sk-ds-1234567890abcdef", ImageProvider: "grok", GrokKey: "xai-abcdefghijkl" } });
 	assert.equal(panel.isOn("联网搜索"), false, "默认关着");
@@ -816,9 +819,13 @@ test("联网搜索：只有对话用 DeepSeek 时才有这张卡片；点开关�
 	assert.deepEqual(readSettings(), { WebSearch: "1" });
 	assert.equal(panel.isOn("联网搜索"), true);
 
-	panel.choose(panel.select("对话模型", "服务商"), "grok");
-	assert.ok(!panel.titles().includes("联网搜索"), "换成别家，这张卡片就没了");
-	assert.ok(!panel.section("绘图").querySelector(".foot").textContent.includes("联网搜索"), "别家服务商用不了联网搜索，不提它");
+	panel.choose(panel.select("对话模型", "服务商"), "gemini");
+	assert.equal(panel.section("联网搜索").querySelector(".hint").textContent, "使用 Gemini 原生 Google 搜索");
+	assert.deepEqual(panel.activeNote("联网搜索"), ["打开：这时 Siri 不能画图。"]);
+
+	panel.choose(panel.select("对话模型", "服务商"), "relay");
+	assert.ok(!panel.titles().includes("联网搜索"), "切到默认 OpenAI Chat 中转时没有联网搜索");
+	assert.ok(!panel.section("绘图").querySelector(".foot").textContent.includes("联网搜索"), "当前不支持联网搜索时不提它");
 });
 
 test("联网搜索：中转切到 Responses / Claude 时显示卡片，Responses 可与画图共存、Claude 格式下的 Gemini 与画图互斥", async () => {
@@ -938,7 +945,7 @@ test("换页：草稿不会丢，标题和高亮的标签跟着变；只画当�
 	panel.go("模型");
 	assert.equal(panel.page(), "模型");
 	assert.equal(panel.app.querySelector("h1").textContent, "模型");
-	assert.deepEqual(panel.titles(), ["对话模型", "测试连接", "绘图"]);
+	assert.deepEqual(panel.titles(), ["对话模型", "联网搜索", "测试连接", "绘图"]);
 	assert.equal(panel.barCount(), "1 项未保存", "草稿还在");
 	assert.equal(panel.tabNames().length, 5);
 

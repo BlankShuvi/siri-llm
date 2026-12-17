@@ -603,17 +603,17 @@ export function client(boot) {
 	const chatFormat = () => {
 		const item = provider();
 		if (item.relay) return val("RelayFormat") || "openai";
-		if (item.custom) return item.format || "openai";
-		return item.id === "claude" ? "anthropic" : "openai";
+		return item.format || "openai";
 	};
 
-	/** 当前对话服务商能否开启联网搜索：支持 Responses、Claude 格式以及 DeepSeek；exclusive 表示与画图互斥 */
+	/** 当前对话服务商能否开启联网搜索：支持 Responses、Gemini 原生、Claude 格式以及 DeepSeek；exclusive 表示与画图互斥 */
 	const searchCapability = () => {
 		const item = provider();
 		const format = chatFormat();
 		const model = val(modelName(item)) || item.model || "";
 		if (item.id === "deepseek") return { hint: "只有 deepseek-flash 支持", exclusive: true };
-		if (format === "responses") return { hint: "使用 Responses 原生 web_search", exclusive: false };
+		if (format === "gemini") return { hint: "使用 Gemini 原生 Google 搜索", exclusive: true };
+		if (format === "responses") return { hint: item.id === "grok" ? "使用 Grok 原生 web_search" : "使用 Responses 原生 web_search", exclusive: false };
 		if (format === "anthropic") {
 			const isGemini = /gemini/i.test(model);
 			return { hint: isGemini ? "经 Claude 接口触发 Google 搜索" : "使用 Claude 原生 web_search", exclusive: isGemini };
@@ -645,7 +645,7 @@ export function client(boot) {
 			h(
 				"div",
 				{ class: "explain" },
-				h("p", { class: "summary" }, "回答前先上网搜索，回答里附上来源卡片。"),
+				h("p", { class: "summary" }, "Siri 对话和视觉智能在回答前先上网搜索，回答里附上来源卡片。"),
 				h("p", { class: "state" + (on ? " active" : "") }, cap.exclusive ? "打开：这时 Siri 不能画图。" : "打开：可与画图同时使用。"),
 				h("p", { class: "state" + (on ? "" : " active") }, "关闭：只用模型自己的知识回答。"),
 			),

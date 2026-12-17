@@ -67,7 +67,7 @@ These arguments can also be changed in the [settings panel](#settings-panel); it
 | `GeminiKey`, `GeminiModel` | Gemini API key and model name |
 | `DeepSeekKey`, `DeepSeekModel` | DeepSeek API key and model name |
 | `RelayURL`, `RelayKey`, `RelayModel`, `RelayFormat` | General relay: URL, key, model name, and format (`openai`, `responses`, or `anthropic`) |
-| `WebSearch` | Web search: `0` (off) by default; set to `1` to enable. Supports Responses format, Claude format (including relays and custom providers), and DeepSeek's `deepseek-flash`; see [Web Search](#web-search) |
+| `WebSearch` | Web search: `0` (off) by default; set to `1` to enable. Supports built-in Grok / Claude / ChatGPT / Gemini / DeepSeek (`deepseek-flash`), plus Responses and Claude format relays/custom providers, for Siri conversation and Visual Intelligence; see [Web Search](#web-search) |
 | `ImageProvider`, `ImageModel` | Image provider (`grok` / `openai` / `gemini` / `relay`; leave empty to disable image generation) and model name |
 | `SystemPrompt` | System prompt; leave empty for the built-in one |
 | `ComposePrompt` | Prompt for Compose (Writing Tools "Compose"); leave empty for the built-in one |
@@ -81,7 +81,7 @@ These arguments can also be changed in the [settings panel](#settings-panel); it
 
 - **The API key must be a developer-platform API key.** Web subscription logins for Claude or ChatGPT do not work.
 - Default model names are only references; change them to names your account can use.
-- The three built-in presets always add one parameter to conversation requests: Grok `grok-4.3` through `grok-4.7` get `reasoning_effort: "low"` (the default strength takes ten-plus seconds or longer); DeepSeek gets `thinking: {"type": "disabled"}` (thinking is on by default, and requests with tools must return all historical thinking content or they get a 400; turning it off behaves like the original `deepseek-chat`); GPT with the default `gpt-6-luna` gets `reasoning_effort: "none"` (in Chat Completions, this is the only way GPT-6 models can use tools). To control parameters yourself, use a custom provider's "Extra request body arguments".
+- Two built-in presets always add one parameter to conversation requests: Grok (via the Responses API) `grok-4.3` through `grok-4.7` get `reasoning: {"effort": "low"}` (the default strength takes ten-plus seconds or longer); DeepSeek gets `thinking: {"type": "disabled"}` (thinking is on by default, and requests with tools must return all historical thinking content or they get a 400; turning it off behaves like the original `deepseek-chat`). Built-in ChatGPT now uses the Responses API directly and no longer needs the Chat Completions `reasoning_effort: "none"` workaround. To control parameters yourself, use a custom provider's "Extra request body arguments".
 - Do not use English double quotes in module argument text. Characters such as `& = % +` are safe. (Writing system prompts in the settings panel has no such restriction.)
 - Relay URLs should end at `/v1`; if only a domain is given, `/v1` is appended automatically. A complete endpoint URL also works.
 - If the relay is self-hosted and does not need a key, `RelayKey` can be empty.
@@ -164,12 +164,12 @@ Only enabled when `ImageProvider` is set. Flow:
 | `relay` | Must set `ImageModel` | `RelayKey`; URL uses `RelayURL` |
 
 - Gemini image generation uses native `:generateContent` and requires a paid key. The Imagen series has been discontinued; setting it shows a message directly.
-- Image editing (img2img, background swap, style transfer): when photos are attached in Siri (or in a follow-up of a photo session) and the user asks to edit them, up to 4 photos from the latest photo message are sent to the image API. Supported on **Gemini** (native `:generateContent` with `inlineData`), **ChatGPT** (`api.openai.com` JSON `/images/edits`), and **Grok** (`api.x.ai` JSON `/images/edits`); relays cannot edit: an edit request gets a clear error message, while a question that only has photos attached is still drawn from the text as before.
+- Iterative image editing (img2img, background swap, style transfer): when photos are attached in Siri (or in a follow-up of a photo or image-generation session) and the user asks to edit them, up to 4 photos from the latest photo message—or the previously generated local image—are sent to the image API. Supported on **Gemini** (native `:generateContent` with `inlineData`), **ChatGPT** (`api.openai.com` JSON `/images/edits`), and **Grok** (`api.x.ai` JSON `/images/edits`); relays cannot edit: an edit request gets a clear error message, while a question that only has photos attached is still drawn from the text as before.
 - If a custom provider or relay URL is `generativelanguage.googleapis.com`, image generation also uses Gemini's native API; other URLs use OpenAI-style `/images/generations` (models starting with `gpt-image` automatically request JPEG to avoid large images exceeding local storage limits; if the upstream rejects the parameter with 400, the module retries once without it).
 - The conversation model must support tool calling (official APIs of these providers do; for relays it depends on the model behind them). If unsupported, the script removes tools and tries again; then it can only chat, not generate images.
-- GPT models such as `gpt-6.2-sol` cannot use tools in Chat Completions. To generate images, use the default `gpt-6-luna`, or choose OpenAI Responses format in a relay or custom provider.
+- Built-in ChatGPT uses the OpenAI Responses API directly, so models such as `gpt-6-luna` and `gpt-6.2-sol` can use image generation and web search directly; when using `gpt-6.2-sol` through a relay or custom provider, choose OpenAI Responses format.
 - Claude and DeepSeek cannot generate images themselves; you can chat with them and use another provider for images.
-- DeepSeek, or Gemini called through a Claude-format interface, cannot generate images while [Web Search](#web-search) is enabled; the Responses format and Claude models can use both together.
+- DeepSeek, built-in Gemini (native Google Search), or Gemini called through a Claude-format interface cannot generate images while [Web Search](#web-search) is enabled; built-in ChatGPT / Grok (Responses format) and Claude models can use both together.
 - Up to 5 recent images are kept locally (about 18 MB total), and each image must be under 9 MB.
 - Image generation is slower than chat; set `Timeout` to 60 seconds or more. Chat and image generation share this time budget; generation plus download must fit within it.
 - To let Surge intercept image requests, the module adds `yabuli-sh-prod.oss-cn-shanghai.aliyuncs.com` to MITM hostnames. Real Qwen image paths are different and are not intercepted.
@@ -180,14 +180,15 @@ Not supported, and no need: Qwen itself cannot generate video. Captured answers 
 
 ## Web Search
 
-Off by default. Set `WebSearch` to `1`, or turn on "Web search" on the "Model" page in the settings panel, and Siri conversation and the panel's "Test connection" will search the web first when needed before answering.
+Off by default. Set `WebSearch` to `1`, or turn on "Web search" on the "Model" page in the settings panel, and Siri conversation, Visual Intelligence, and the panel's "Test connection" will search the web first when needed before answering.
 
 - Supported configurations:
-  - **OpenAI Responses format** (relay set to `responses`, or a custom provider set to OpenAI Responses): automatically includes `{"type": "web_search"}`, and can be used together with image generation.
+  - **OpenAI / Grok Responses format** (built-in ChatGPT, built-in Grok, relay set to `responses`, or a custom provider set to OpenAI Responses): automatically includes `{"type": "web_search"}`, and can be used together with image generation.
+  - **Native Gemini format** (built-in Gemini via `:generateContent`): automatically includes `{"google_search": {}}`; image generation is paused while enabled due to upstream tool restrictions.
   - **Claude format** (built-in Claude, relay set to `anthropic`, or a custom provider set to Claude format): automatically includes `web_search_20250305`. Claude models can use both web search and image generation; if Gemini is called in Claude format through a compatible relay (mapped to Google Search), image generation is paused to satisfy upstream limits.
   - **DeepSeek's `deepseek-flash`**: includes the two tools `deepseek_web_search` and `deepseek_read_url`, with thinking disabled; image generation is unavailable when enabled (see [Known Limitations](#known-limitations) for why).
-- Source cards are appended below the answer. The module converts each provider's citations (`message.annotations`, Responses `annotations`, Anthropic `citations`, and `web_search_tool_result`) into Qwen's `url_citation`: duplicate URLs are kept once, only http(s) links are accepted, up to 20 entries.
-- Only used for Siri conversation (and panel tests); Writing Tools and Visual Intelligence do not search.
+- Source cards are appended below the answer. The module converts each provider's citations (`message.annotations`, Responses `annotations`, xAI top-level `citations`, Gemini `groundingMetadata.groundingChunks`, Anthropic `citations`, and `web_search_tool_result`) into Qwen's `url_citation`: duplicate URLs are kept once, only http(s) links are accepted, up to 20 entries.
+- Used for Siri conversation, Visual Intelligence (and panel tests); Writing Tools does not search.
 - When the upstream rejects tools, the module drops them step by step and retries: if both web search and image generation are on, it first drops only web search (image generation stays; that answer is not web-searched), and only drops everything if still rejected (chat only). This also handles admins disabling web search on Claude, with an explanation in the log.
 - Follow-ups carry only the answer text; web pages read in the previous round are not included.
 - Search is slower than normal answers; increase `Timeout` if it does not finish.
@@ -224,7 +225,7 @@ If the name is too long, the settings page may truncate it; shorten `AccountText
 
 The camera's "Visual Intelligence" (point at something and ask what it is) also uses Qwen. It sends to the same address as Siri, with User-Agent `VisualIntelligence` and `response_configuration_group_id` = `siri.visualIntelligenceCamera`; the user message contains only a photo, no text. It expects the same JSON as Siri conversation (`content`, `suggestions`, `summary`).
 
-- **Prompt**: if the model can see images, it uses Visual Intelligence's own prompt (built-in: first say what is mainly in the image, read and translate visible text into Chinese, concise, no small talk, say so if unclear). To change it, use `VisionPrompt` or "Visual Intelligence prompt" in the settings panel. No tools, no image generation.
+- **Prompt**: if the model can see images, it uses Visual Intelligence's own prompt (built-in: first say what is mainly in the image, read and translate visible text into Chinese, concise, no small talk, say so if unclear). To change it, use `VisionPrompt` or "Visual Intelligence prompt" in the settings panel. No image generation; when [Web Search](#web-search) is enabled and supported, it searches the web and attaches source cards, falling back to plain vision if upstream rejects tools.
 - **Model must support vision**: Grok, Claude, GPT, Gemini, DeepSeek, and relays are assumed to support vision by default. The exception is DeepSeek `deepseek-v4-pro`: official docs say it does not support images, so it is treated as no-vision (`deepseek-flash` works).
 - **If the model cannot see images**, it is not called (it would only make things up); the answer explains this and gives two options: switch to a model that supports vision, or disable Visual Intelligence in "Takeover" so it goes to Qwen.
 - **Follow-up**: a follow-up request contains only the new sentence; the photo is included from stored history, see [Follow-up Questions](#follow-up-questions).
