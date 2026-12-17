@@ -106,10 +106,13 @@ async function drawImage(cfg, messages, call, replyText, left) {
 	const hasLatestPhoto = Boolean(messages.at(-1)?.parts.some(part => part.type === "image"));
 	const hasPrevGenerated = Boolean(messages.at(-2)?.role === "assistant" && messages.at(-2)?.parts.some(part => part.type === "image_ref"));
 	const useInput = call.arguments?.use_input_images === true || (call.arguments?.use_input_images !== false && (hasLatestPhoto || hasPrevGenerated) && canEditImages(cfg.image));
-	const images = useInput ? sourceImages(messages) : [];
+	let images = useInput ? sourceImages(messages) : [];
 	if (images.length) log.info(`改图：附带原图 ${images.length} 张`);
 	try {
-		const bytes = await generateImage(cfg.image, prompt, { timeout: left(), policy: cfg.policy, images });
+		// 发出请求后即释放本地引用，避免旧图 base64 与新图解码/落盘重叠占满代理扩展内存
+		const pending = generateImage(cfg.image, prompt, { timeout: left(), policy: cfg.policy, images });
+		images = null;
+		const bytes = await pending;
 		return { ok: true, kind: "image", text: caption, image: { ...publishImage(bytes), prompt } };
 	} catch (error) {
 		return fail(reasonOf(error));

@@ -200,7 +200,9 @@ async function requestImage(image, prompt, { timeout, policy, images = [] }) {
  * @returns {Promise<Uint8Array>} 图片字节
  * @throws {UpstreamError} 请求失败、不支持改图、返回里没有图片时
  */
-export async function generateImage(image, prompt, { timeout, policy, images = [] }) {
+export async function generateImage(image, prompt, options = {}) {
+	let { timeout, policy, images = [] } = options;
+	options = null;
 	const started = Date.now();
 	let result;
 	try {
@@ -211,6 +213,8 @@ export async function generateImage(image, prompt, { timeout, policy, images = [
 		const extra = Object.fromEntries(Object.entries(image.extra).filter(([key]) => !optional.includes(key)));
 		result = await requestImage({ ...image, extra }, prompt, { timeout: Math.max(1, secondsLeft(started, timeout)), policy, images });
 	}
+	// 上游响应已拿到，解码或下载新图前释放旧图引用，降低代理扩展峰值内存
+	images = null;
 	// 下载只能用生成剩下的时间，两段加起来不能超过总时限
 	const left = Math.max(1, secondsLeft(started, timeout));
 	const bytes = result.b64 ? base64ToBytes(result.b64) : await downloadImage(result.url, { timeout: left, policy });
