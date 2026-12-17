@@ -42,7 +42,7 @@ export const imageRejected = error => error instanceof UpstreamError && [400, 41
 export const failureText = error => (typeof error === "string" ? error : (error?.message ?? String(error)));
 
 /** 连接被对方断开一类的瞬时错误（不含超时）：多半是复用了已经失效的空闲连接，重发一次就能通 */
-const DROPPED = /\bEOF\b|connection reset|broken pipe|socket hang up|stream closed|unexpected end/i;
+const DROPPED = /\bEOF\b|connection reset|broken pipe|socket hang up|socket closed|stream closed|unexpected end/i;
 /** 上游回 503 是模型太忙（Gemini 的「high demand」就是这样）：隔一会儿再发一次，多半就通了 */
 const BUSY_STATUS = 503;
 const BUSY_PAUSE_MS = 1000;

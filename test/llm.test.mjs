@@ -326,7 +326,7 @@ const POST = { url: "https://example.com/x", method: "POST", timeout: 30 };
 test("fetchWithRetry：连接被对方断开（各种说法）就重发一次，重发的请求和原来的一样，不加 Connection 头", async t => {
 	let failure = "";
 	const seen = stubHttp(t, "post", (_, callback, count) => (count === 1 ? callback(failure) : callback(null, GOOD, "{}")));
-	for (const text of ["Read stream EOF", "read tcp 10.0.0.2:443: connection reset by peer", "Connection reset", "write: broken pipe", "socket hang up", "stream closed", "Unexpected end of stream"]) {
+	for (const text of ["Read stream EOF", "read tcp 10.0.0.2:443: connection reset by peer", "Connection reset", "write: broken pipe", "socket hang up", 'Error Domain=LNGCDAsyncSocketErrorDomain Code=7 "Socket closed by remote peer"', "stream closed", "Unexpected end of stream"]) {
 		failure = text;
 		seen.length = 0;
 		const response = await fetchWithRetry({ ...POST, body: "b" });
