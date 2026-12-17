@@ -2,6 +2,7 @@ import { DEFAULT_COMPOSE_PROMPT } from "./compose.mjs";
 import { customProviderId, parseProviderId, readCustom, resolveCustom } from "./custom.mjs";
 import { DEFAULT_VISION_PROMPT } from "./vision.mjs";
 import { DEFAULT_PROVIDER, PROVIDERS, resolveProviderName, resolveServerTools } from "./providers.mjs";
+import { buildChatThinkingBody, buildImageThinkingExtra, findThinkingEntry } from "./thinking.mjs";
 import { isGeminiURL, normalizeRelayURL } from "./urls.mjs";
 
 export { normalizeRelayURL };
@@ -91,16 +92,12 @@ export const IMAGE_PROVIDERS = Object.keys(PROVIDERS).filter(name => PROVIDERS[n
 /** Imagen 已从 Gemini API 下线，发过去只会 404；Google 的地址配了 imagen 模型时，直接说明该换什么 */
 const imagenGone = (baseURL, model) => (isGeminiURL(baseURL) && /^(?:models\/)?imagen/i.test(model) ? "Imagen 系列已经从 Gemini API 下线，请把绘图模型（ImageModel）改成 gemini-nano-banana-3。" : "");
 
-/** 画图请求的额外参数：gpt-image 默认要 JPEG；Gemini 3 / Nano Banana 3 绘图默认降思考到 MINIMAL 提速。均为 optionalExtra，上游不认时 generateImage 会去掉重试 */
-function imageExtra(baseURL, model, own = {}) {
-	const soft = isGeminiURL(baseURL)
-		? /^(?:models\/)?(?:gemini-nano-banana-3|gemini-3(?:\.\d+)?-.*image)/i.test(model) && !("thinkingConfig" in own)
-			? { thinkingConfig: { thinkingLevel: "MINIMAL" } }
-			: {}
-		: /^gpt-image/i.test(model) && !("output_format" in own)
-			? { output_format: "jpeg" }
-			: {};
-	return { extra: { ...soft, ...own }, ...(Object.keys(soft).length > 0 && { optionalExtra: Object.keys(soft) }) };
+/** 画图请求的额外参数：gpt-image 默认要 JPEG；Gemini 绘图按依据表的自动预设（如 Nano Banana 3 默认 MINIMAL）提速（均标为 optionalExtra）。用户显式配置了 ImageThinkingLevel 时以用户为准 */
+function imageExtra(baseURL, model, own = {}, thinkingLevel = "") {
+	const explicit = buildImageThinkingExtra(baseURL, thinkingLevel);
+	const autoThinking = isGeminiURL(baseURL) && !explicit && !("thinkingConfig" in own) ? findThinkingEntry(model, "image")?.preset : "";
+	const soft = autoThinking ? buildImageThinkingExtra(baseURL, autoThinking) : !isGeminiURL(baseURL) && /^gpt-image/i.test(model) && !("output_format" in own) ? { output_format: "jpeg" } : {};
+	return { extra: { ...soft, ...own, ...explicit }, ...(Object.keys(soft).length > 0 && { optionalExtra: Object.keys(soft) }) };
 }
 
 /**
@@ -127,7 +124,7 @@ function resolveImage(args) {
 	const gone = imagenGone(baseURL, model);
 	if (gone) return failed(gone);
 	if (!key && name !== "relay") return failed(`${preset.label} 的密钥（${preset.arg}Key）没填，画图要用它。`);
-	return { ok: true, provider: name, label: preset.label, baseURL, key, model, ...imageExtra(baseURL, model, preset.image.body?.(model)) };
+	return { ok: true, provider: name, label: preset.label, baseURL, key, model, ...imageExtra(baseURL, model, preset.image.body?.(model), text("ImageThinkingLevel")) };
 }
 
 /**
@@ -154,7 +151,7 @@ function resolveCustomImage(args, id) {
 		baseURL,
 		key: profile.key,
 		model,
-		...imageExtra(baseURL, model),
+		...imageExtra(baseURL, model, {}, args.ImageThinkingLevel ?? ""),
 		...(profile.userAgent && { userAgent: profile.userAgent }),
 		...(Object.keys(profile.headers).length > 0 && { headers: profile.headers }),
 	};
@@ -221,8 +218,11 @@ export function resolveConfig(args) {
 	if (!name) return { ok: false, error: `Provider 填得不对（${text("Provider")}）。可以填：${Object.keys(PROVIDERS).join("、")}` };
 
 	const customId = parseProviderId(name);
-	const base = customId ? resolveCustom(args, customId) : resolveBuiltin(name, text);
-	if (!base.ok) return base;
+	const resolved = customId ? resolveCustom(args, customId) : resolveBuiltin(name, text);
+	if (!resolved.ok) return resolved;
+	const thinkingBody = buildChatThinkingBody(resolved, text("ThinkingLevel"));
+	const mergedBody = customId ? { ...thinkingBody, ...resolved.body } : { ...resolved.body, ...thinkingBody };
+	const base = Object.keys(mergedBody).length > 0 ? { ...resolved, body: mergedBody } : resolved;
 
 	const search = text("WebSearch") === "1" ? resolveServerTools(base) : null;
 	const image = resolveImage(args);

@@ -44,7 +44,8 @@ src/web-style.mjs     Settings panel styles (glass / minimal themes, phone botto
 src/web-icon.mjs      Settings panel app icons (light / dark, data URIs)
 src/settings.mjs      Settings saved in the panel, merged with module arguments
 src/settings-rules.mjs  Validation rules for values submitted by the panel (one per module argument)
-src/models.mjs        Fetch model lists from providers
+src/models.mjs        Fetch model lists from providers (and extract API thinking capability metadata)
+src/thinking.mjs      Official per-model thinking intensity catalog for chat and image models, API capability extraction, and per-protocol request mapping (unrecognized models fall back to a free-text input in the panel)
 src/test-model.mjs    Test models (shared by Surge panel and settings panel)
 src/now.mjs           "Current time" description
 src/compose.mjs       Compose (Writing Tools "Compose"): built-in prompt, output format, split answer into body and three suggestions

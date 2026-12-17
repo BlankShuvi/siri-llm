@@ -303,7 +303,7 @@ test("余额：DeepSeek 打开页面就自动查一次，点「刷新」再查�
 
 test("对话模型：中转多出「地址」「接口格式」；换服务商后这些行消失，模型栏换成那一家的默认模型；这时有 1 项未保存", async () => {
 	const panel = await openPanel({ args: { ...RELAY, RelayKey: "k" } });
-	assert.deepEqual(panel.labels("对话模型"), ["服务商", "地址", "接口格式", "模型", "密钥"]);
+	assert.deepEqual(panel.labels("对话模型"), ["服务商", "地址", "接口格式", "模型", "思考强度", "密钥"]);
 	assert.equal(panel.input("对话模型", "地址").value, "http://127.0.0.1:1/v1");
 	assert.equal(panel.input("对话模型", "模型").value, "m1");
 	assert.equal(panel.input("对话模型", "模型").attrs.placeholder, "必填");
@@ -316,7 +316,7 @@ test("对话模型：中转多出「地址」「接口格式」；换服务商�
 	assert.equal(panel.barShown(), false, "改回原值，不再算修改");
 
 	panel.choose(panel.select("对话模型", "服务商"), "grok");
-	assert.deepEqual(panel.labels("对话模型"), ["服务商", "模型", "密钥"]);
+	assert.deepEqual(panel.labels("对话模型"), ["服务商", "模型", "思考强度", "密钥"]);
 	assert.equal(panel.input("对话模型", "模型").value, "grok-4.7");
 	assert.equal(panel.input("对话模型", "密钥").attrs.placeholder, "必填");
 	assert.equal(panel.barShown(), true);
@@ -329,7 +329,7 @@ test("对话模型：中转多出「地址」「接口格式」；换服务商�
 	// 换回去，草稿就空了
 	panel.choose(panel.select("对话模型", "服务商"), "relay");
 	assert.equal(panel.barShown(), false);
-	assert.deepEqual(panel.labels("对话模型"), ["服务商", "地址", "接口格式", "模型", "密钥"]);
+	assert.deepEqual(panel.labels("对话模型"), ["服务商", "地址", "接口格式", "模型", "思考强度", "密钥"]);
 });
 
 test("编辑和保存：只把改过的项交给保存；改回原值就不算修改；保存后栏收起、顶部和右上角刷新、提示「已保存」", async () => {
@@ -546,12 +546,12 @@ test("绘图：没选服务商时只有一行；选了才出现模型、测试�
 	);
 
 	panel.choose(panel.select("绘图", "服务商"), "relay");
-	assert.deepEqual(panel.labels("绘图"), ["服务商", "模型"]);
+	assert.deepEqual(panel.labels("绘图"), ["服务商", "模型", "思考强度"]);
 	assert.match(panel.section("绘图").querySelector(".foot").textContent, /和对话用的是同一把密钥/);
 	assert.equal(panel.hasButton("画一张试试"), true);
 
 	panel.choose(panel.select("绘图", "服务商"), "grok");
-	assert.deepEqual(panel.labels("绘图"), ["服务商", "模型", "密钥"]);
+	assert.deepEqual(panel.labels("绘图"), ["服务商", "模型", "思考强度", "密钥"]);
 	assert.equal(panel.input("绘图", "模型").attrs.placeholder, "grok-imagine-image-2.0");
 	assert.equal(panel.input("绘图", "密钥").attrs.placeholder, "已填写 xai-…ijkl");
 	assert.ok(!panel.section("绘图").querySelector(".foot").textContent.includes("同一把密钥"));
@@ -1022,4 +1022,76 @@ test("等数据回来之前先显示「正在载入」，不是一片空白", as
 	runClient(client, { token: "abc123", document, fetch: () => new Promise(() => {}) });
 	assert.equal(document.containers.app.querySelector("h1").textContent, "正在载入");
 	assert.match(document.containers.app.textContent, /稍等一下/);
+});
+
+test("思考强度：按对话和绘图模型动态切换下拉档位；接口返回能力优先；未知模型自动切换为手填输入框", async t => {
+	const up = await startFakeProvider({
+		other: req =>
+			req.url.includes("limit=1000")
+				? {
+						body: {
+							data: [
+								{ id: "claude-live-custom", capabilities: { thinking: { supported: true, types: { disabled: { supported: true } } }, effort: { supported: true, low: { supported: true }, high: { supported: true }, max: { supported: true } } } },
+								{ id: "claude-no-think", capabilities: { thinking: { supported: false }, effort: { supported: false } } },
+							],
+						},
+					}
+				: { body: { data: [{ id: "m-unknown" }] } },
+	});
+	t.after(() => up.close());
+	const panel = await openPanel({ args: { Provider: "gemini", GeminiKey: "AIza-1", GeminiModel: "gemini-4-hydrogen", ImageProvider: "gemini", ImageModel: "gemini-nano-banana-3" } });
+	panel.go("模型");
+
+	// 1. Gemini 4 对话：下拉档位不含 minimal；切到 gemini-3.5-flash-lite 后立即带出 minimal；填未知模型立即切换为手填输入框
+	assert.deepEqual(
+		panel.select("对话模型", "思考强度").children.map(option => option.value),
+		["", "low", "medium", "high", "xhigh"],
+	);
+	panel.type(panel.input("对话模型", "模型"), "gemini-3.5-flash-lite");
+	assert.deepEqual(
+		panel.select("对话模型", "思考强度").children.map(option => option.value),
+		["", "minimal", "low", "medium", "high"],
+	);
+	panel.type(panel.input("对话模型", "模型"), "gemini-5-unreleased");
+	assert.equal(panel.select("对话模型", "思考强度"), null, "未知模型切为手填输入框");
+	panel.type(panel.input("对话模型", "思考强度"), "ultra");
+
+	// 2. 绘图思考强度：Nano Banana 3 下拉 → 3.1-flash-image 两档 → 3-pro-image 固定 high → 未知模型手填
+	assert.deepEqual(
+		panel.select("绘图", "思考强度").children.map(option => option.value),
+		["", "minimal", "low", "medium", "high"],
+	);
+	panel.type(panel.input("绘图", "模型"), "gemini-3.1-flash-image-preview");
+	assert.deepEqual(
+		panel.select("绘图", "思考强度").children.map(option => option.value),
+		["", "minimal", "high"],
+	);
+	panel.type(panel.input("绘图", "模型"), "gemini-3-pro-image-preview");
+	assert.equal(panel.select("绘图", "思考强度"), null);
+	assert.match(panel.value("绘图", "思考强度"), /固定为 high/);
+	panel.type(panel.input("绘图", "模型"), "future-img-model");
+	panel.type(panel.input("绘图", "思考强度"), "medium");
+
+	panel.button("保存").click();
+	await panel.settle();
+	assert.equal(readSettings().ThinkingLevel, "ultra");
+	assert.equal(readSettings().ImageThinkingLevel, "medium");
+
+	// 3. Claude 格式「选择」拉取接口 capabilities.effort 后，实时覆盖未知模型并按接口档位渲染下拉
+	panel.choose(panel.select("对话模型", "服务商"), "relay");
+	panel.type(panel.input("对话模型", "地址"), `${up.url}/v1`);
+	panel.cardButton("对话模型", "Claude").click();
+	panel.cardButton("对话模型", "选择").click();
+	await panel.settle();
+	panel
+		.sheet()
+		.findAll(element => element.hasClass("pick") && element.textContent === "claude-live-custom")[0]
+		.click();
+	assert.deepEqual(
+		panel.select("对话模型", "思考强度").children.map(option => option.value),
+		["", "off", "low", "high", "max", "ultra"],
+		"来自接口的真实档位 + 保留已存值避免丢失",
+	);
+	panel.type(panel.input("对话模型", "模型"), "claude-no-think");
+	assert.match(panel.value("对话模型", "思考强度"), /接口返回该模型不支持思考/);
 });

@@ -67,8 +67,9 @@ Surge、Loon、Quantumult X、Stash、Shadowrocket 通用：把 Siri 的通用�
 | `GeminiKey`、`GeminiModel` | Gemini 的密钥和模型名 |
 | `DeepSeekKey`、`DeepSeekModel` | DeepSeek 的密钥和模型名 |
 | `RelayURL`、`RelayKey`、`RelayModel`、`RelayFormat` | 普通中转：地址、密钥、模型名、格式（`openai`、`responses` 或 `anthropic`） |
+| `ThinkingLevel` | 对话思考强度：留空按内置自动策略；支持模型对应的档位或自定义值，在设置面板里会按所选模型自动切换下拉选项或手填框 |
 | `WebSearch` | 联网搜索：默认 `0`（关闭），填 `1` 打开。支持内置 Grok / Claude / ChatGPT / Gemini / DeepSeek（`deepseek-flash`），以及 Responses / Claude 格式的中转与自定义服务商，用于 Siri 对话和视觉智能，见[联网搜索](#联网搜索) |
-| `ImageProvider`、`ImageModel` | 用哪一家画图（`grok` / `openai` / `gemini` / `relay`，留空表示不画图）和模型名 |
+| `ImageProvider`、`ImageModel`、`ImageThinkingLevel` | 用哪一家画图（`grok` / `openai` / `gemini` / `relay`，留空表示不画图）、模型名与绘图思考强度（留空按内置自动策略；Gemini Nano Banana 默认 `minimal`） |
 | `SystemPrompt` | 系统提示词，留空用内置的 |
 | `ComposePrompt` | 创作（写作工具里的「撰写」）的提示词，留空用内置的 |
 | `VisionPrompt` | 视觉智能（相机识图）的提示词，留空用内置的 |
@@ -81,7 +82,7 @@ Surge、Loon、Quantumult X、Stash、Shadowrocket 通用：把 Siri 的通用�
 
 - **密钥必须是开发者平台的 API 密钥。** Claude、ChatGPT 的网页版订阅登录不能用。
 - 模型名默认值只是参考，请改成你的账号能用的名称。
-- 三家内置预设会在对话请求里固定带一个参数：Grok（走 Responses 接口）的 `grok-4.3` 到 `grok-4.7` 带 `reasoning: {"effort": "low"}`（默认强度要等十几秒甚至更久）；Gemini 的 `gemini-3` / `gemini-4` 非 `lite` 型号（如 `gemini-4-neon`）带 `generationConfig.thinkingConfig.thinkingLevel: "LOW"`（默认 `HIGH` / `MEDIUM` 在非流式下易触发 Siri 与视觉智能超时；`flash-lite` 默认 `minimal` 不改）；DeepSeek 带 `thinking: {"type": "disabled"}`（默认开思考，而带工具的请求要回传全部历史思考内容，否则报 400；关掉和原来的 `deepseek-chat` 一样）。内置 ChatGPT 已直接走 Responses 接口，不再需要 Chat Completions 里的 `reasoning_effort: "none"` 限制。想自己控制参数，用自定义服务商的「额外请求体参数」。
+- 三家内置预设会在对话请求里默认带思考强度参数（留空即走自动策略，也可在设置面板「模型」页的「思考强度」里按所选模型直接调整）：Grok（走 Responses 接口）的 `grok-4.3` 到 `grok-4.7` 默认 `reasoning: {"effort": "low"}`（默认强度要等十几秒甚至更久）；Gemini 的 `gemini-3` / `gemini-4` 非 `lite` 型号（如 `gemini-4-neon`）默认 `generationConfig.thinkingConfig.thinkingLevel: "LOW"`（默认 `HIGH` / `MEDIUM` 在非流式下易触发 Siri 与视觉智能超时；`flash-lite` 默认 `minimal` 不改）；DeepSeek 默认 `thinking: {"type": "disabled"}`（默认开思考，而带工具的请求要回传全部历史思考内容，否则报 400；关掉和原来的 `deepseek-chat` 一样）。内置 ChatGPT 已直接走 Responses 接口，不再需要 Chat Completions 里的 `reasoning_effort: "none"` 限制。想覆盖更多参数，还可使用自定义服务商的「额外请求体参数」。
 - 模块参数里的文本不要出现英文双引号。`& = % +` 等字符可以放心用。（在设置面板里写系统提示词没有这个限制。）
 - 中转地址写到 `/v1` 为止，只写域名时自动补 `/v1`；也可以直接写完整的接口地址。
 - 中转如果是自己搭的、不需要密钥，`RelayKey` 可以留空。
