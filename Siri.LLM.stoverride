@@ -218,17 +218,17 @@ tiles:
 
 script-providers:
   SiriLLM.request:
-    url: https://raw.githubusercontent.com/SirilLM/siri-llm/main/dist/SiriLLM.request.js
+    url: https://raw.githubusercontent.com/BlankShuvi/siri-llm/personal/dist/SiriLLM.request.js
     interval: 86400
   SiriLLM.account:
-    url: https://raw.githubusercontent.com/SirilLM/siri-llm/main/dist/SiriLLM.account.js
+    url: https://raw.githubusercontent.com/BlankShuvi/siri-llm/personal/dist/SiriLLM.account.js
     interval: 86400
   SiriLLM.image:
-    url: https://raw.githubusercontent.com/SirilLM/siri-llm/main/dist/SiriLLM.image.js
+    url: https://raw.githubusercontent.com/BlankShuvi/siri-llm/personal/dist/SiriLLM.image.js
     interval: 86400
   SiriLLM.web:
-    url: https://raw.githubusercontent.com/SirilLM/siri-llm/main/dist/SiriLLM.web.js
+    url: https://raw.githubusercontent.com/BlankShuvi/siri-llm/personal/dist/SiriLLM.web.js
     interval: 86400
   SiriLLM.panel:
-    url: https://raw.githubusercontent.com/SirilLM/siri-llm/main/dist/SiriLLM.panel.js
+    url: https://raw.githubusercontent.com/BlankShuvi/siri-llm/personal/dist/SiriLLM.panel.js
     interval: 86400
