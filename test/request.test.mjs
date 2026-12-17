@@ -1220,26 +1220,69 @@ test("联网搜索（DeepSeek）：默认不带联网工具；打开后带上联
 	assert.deepEqual(talkOf(up.requests[2]), [said("user", "DeepSeek 最近有什么更新"), said("assistant", "DeepSeek 已原生支持联网搜索。"), said("user", "还能干嘛")]);
 });
 
-test("联网搜索（DeepSeek）打开时不画图：配了绘图也只带联网工具，内置提示词是不画图的版本；关掉之后照旧能画图", async t => {
-	const up = await startUpstream((_, res) => reply(res, openaiReply("好的")));
+test("联网搜索与画图自动切换（DeepSeek / Gemini）：普通问答只带联网工具，画图和连续改图自动切画图工具", async t => {
+	const catImg = bytesToBase64(fakeJpeg(320, 240));
+	let drawCalls = 0;
+	const up = await startUpstream((req, res) => {
+		if (req.url.includes("gemini-nano-banana")) {
+			return reply(res, { candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/jpeg", data: catImg } }] } }] });
+		}
+		if (req.url.includes(":generateContent")) {
+			if (req.body.tools?.[0]?.functionDeclarations) {
+				const args = drawCalls++ === 0 ? { prompt: "an orange cat", caption: "画好了一只橘猫" } : { prompt: "add sunglasses", caption: "已戴上墨镜" };
+				return reply(res, { candidates: [{ content: { parts: [{ functionCall: { name: "generate_image", args } }] } }] });
+			}
+			return reply(res, {
+				candidates: [
+					{
+						content: { parts: [{ text: "今日科技头条" }] },
+						finishReason: "STOP",
+						groundingMetadata: { groundingChunks: [{ web: { uri: "https://news.example/ai", title: "科技新闻" } }] },
+					},
+				],
+			});
+		}
+		return reply(res, openaiReply("好的"));
+	});
 	t.after(async () => {
 		surge.route = url => url;
 		await up.close();
 	});
 	surge.reset();
-	surge.route = url => url.replace("https://api.deepseek.com", up.url);
-	const args = { Provider: "deepseek", DeepSeekKey: "sk-ds", ImageProvider: "gemini", GeminiKey: "AIza-g" };
+	surge.route = url => url.replace("https://api.deepseek.com", up.url).replace("https://generativelanguage.googleapis.com", up.url);
+	const dsArgs = { Provider: "deepseek", DeepSeekKey: "sk-ds", ImageProvider: "gemini", GeminiKey: "AIza-g", WebSearch: "1" };
 
-	await trigger({ args: { ...args, WebSearch: "1" }, body: ask("嘿Siri画一只小熊猫") });
-	assert.deepEqual(up.requests[0].body.tools, DEEPSEEK_WEB_TOOLS, "没有 generate_image");
+	// DeepSeek：普通问题带联网工具（且用不画图提示词），画图请求自动切画图工具
+	await trigger({ args: dsArgs, body: ask("今天有什么科技新闻") });
+	assert.deepEqual(up.requests[0].body.tools, DEEPSEEK_WEB_TOOLS, "普通问答只带联网工具");
 	expectSystem(up.requests[0].body.messages[0].content, defaultSystemPrompt(false));
 
-	await trigger({ args: { ...args, WebSearch: "0" }, body: ask("嘿Siri画一只小熊猫") });
+	await trigger({ args: dsArgs, body: ask("嘿Siri画一只小熊猫") });
 	assert.deepEqual(
 		up.requests[1].body.tools.map(tool => tool.function.name),
 		["generate_image"],
+		"画图意图自动切到 generate_image",
 	);
 	expectSystem(up.requests[1].body.messages[0].content, defaultSystemPrompt(true));
+
+	// Gemini 原生：同一份 WebSearch=1 + ImageProvider=gemini 配置下，连续画图 → 改图 → 查新闻自动切换
+	const gemArgs = { Provider: "gemini", GeminiKey: "AIza-g", ImageProvider: "gemini", WebSearch: "1" };
+	const t1 = await trigger({ args: gemArgs, body: ask("让千问画一只橘猫") });
+	assert.equal(t1.json.content, "画好了一只橘猫");
+	const sid = created(t1.frames);
+	const c1 = choiceOf(t1.frames);
+	assert.ok(up.requests[2].body.tools[0].functionDeclarations, "第一轮画图只带 functionDeclarations");
+	assert.equal(up.requests[2].body.tools.length, 1);
+
+	const t2 = await trigger({ args: gemArgs, url: FOLLOW_UP(sid), body: followUp("给它戴上墨镜", c1) });
+	assert.equal(t2.json.content, "已戴上墨镜");
+	assert.ok(up.requests[4].body.tools[0].functionDeclarations, "第二轮连续改图自动切回画图工具");
+	assert.equal(up.requests[5].body.contents[0].parts[0].inlineData.data, catImg, "并附带上一轮生成的橘猫原图");
+
+	const t3 = await trigger({ args: gemArgs, url: FOLLOW_UP(sid), body: followUp("今天有什么重要科技新闻", choiceOf(t2.frames)) });
+	assert.equal(t3.json.content, "今日科技头条");
+	assert.deepEqual(up.requests[6].body.tools, GEMINI_WEB_TOOLS, "第三轮普通新闻提问自动切回 google_search");
+	assert.deepEqual(citationsIn(t3.frames), [{ index: 0, title: "科技新闻", url: "https://news.example/ai" }]);
 });
 
 test("联网工具给 Siri 对话和视觉智能（写作工具不带）；不支持的型号不带；上游拒收 tools 时自动降级重试", async t => {

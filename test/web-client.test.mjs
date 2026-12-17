@@ -805,8 +805,8 @@ test("联网搜索：内置 Grok / OpenAI / Gemini / DeepSeek 分别显示对应
 	const calls = panel.calls.length;
 	panel.toggle("联网搜索");
 	assert.equal(panel.isOn("联网搜索"), true);
-	assert.deepEqual(panel.activeNote("联网搜索"), ["打开：这时 Siri 不能画图。"]);
-	assert.match(panel.section("绘图").querySelector(".foot").textContent, /联网搜索打开着，这时不能画图/);
+	assert.deepEqual(panel.activeNote("联网搜索"), ["打开：与画图自动切换（画图或改图时暂停联网）。"]);
+	assert.match(panel.section("绘图").querySelector(".foot").textContent, /画图或改图时自动切到画图/);
 	assert.equal(panel.barCount(), "1 项未保存");
 	assert.equal(panel.calls.length, calls, "点开关不发请求");
 	panel.toggle("联网搜索");
@@ -821,7 +821,7 @@ test("联网搜索：内置 Grok / OpenAI / Gemini / DeepSeek 分别显示对应
 
 	panel.choose(panel.select("对话模型", "服务商"), "gemini");
 	assert.equal(panel.section("联网搜索").querySelector(".hint").textContent, "使用 Gemini 原生 Google 搜索");
-	assert.deepEqual(panel.activeNote("联网搜索"), ["打开：这时 Siri 不能画图。"]);
+	assert.deepEqual(panel.activeNote("联网搜索"), ["打开：与画图自动切换（画图或改图时暂停联网）。"]);
 
 	panel.choose(panel.select("对话模型", "服务商"), "relay");
 	assert.ok(!panel.titles().includes("联网搜索"), "切到默认 OpenAI Chat 中转时没有联网搜索");
@@ -837,13 +837,13 @@ test("联网搜索：中转切到 Responses / Claude 时显示卡片，Responses
 	assert.ok(panel.titles().includes("联网搜索"), "切到 Responses 显示联网搜索");
 	panel.toggle("联网搜索");
 	assert.deepEqual(panel.activeNote("联网搜索"), ["打开：可与画图同时使用。"]);
-	assert.ok(!panel.section("绘图").querySelector(".foot").textContent.includes("这时不能画图"), "Responses 联网与画图可共存");
+	assert.ok(!panel.section("绘图").querySelector(".foot").textContent.includes("自动切到画图"), "Responses 联网与画图可共存");
 
 	panel.button("Claude").click();
 	panel.type(panel.input("对话模型", "模型"), "gemini-4-hydrogen-high");
 	panel.go("模型");
-	assert.deepEqual(panel.activeNote("联网搜索"), ["打开：这时 Siri 不能画图。"]);
-	assert.match(panel.section("绘图").querySelector(".foot").textContent, /联网搜索打开着，这时不能画图/);
+	assert.deepEqual(panel.activeNote("联网搜索"), ["打开：与画图自动切换（画图或改图时暂停联网）。"]);
+	assert.match(panel.section("绘图").querySelector(".foot").textContent, /画图或改图时自动切到画图/);
 });
 
 // ---------- 设置页 ----------

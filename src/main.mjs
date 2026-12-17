@@ -1,9 +1,9 @@
 import { secondsLeft } from "./budget.mjs";
 import { BLANK_REFINEMENTS, composeSystem, splitCompose } from "./compose.mjs";
-import { resolveConfig } from "./config.mjs";
+import { defaultSystemPrompt, resolveConfig } from "./config.mjs";
 import { FEATURE_NAMES, identifyFeature, isEnabled } from "./features.mjs";
 import { headerOf } from "./headers.mjs";
-import { IMAGE_TOOL, canEditImages, generateImage, publishImage, sourceImages } from "./image.mjs";
+import { IMAGE_TOOL, canEditImages, generateImage, isDrawIntent, publishImage, sourceImages } from "./image.mjs";
 import { callModel, imageRejected, toolsRejected } from "./llm.mjs";
 import { complete, log, setLogLevel } from "./log.mjs";
 import { notify } from "./notify.mjs";
@@ -66,15 +66,13 @@ function readRequest(raw, headers) {
 
 /**
  * 请求模型。上游不接受工具时一级一级去掉再试：画图和联网都带着的话，先只去掉联网工具（画图照旧），还不行再全去掉（这时只能聊天，不能画图、不能联网搜索）。
- * @param {object} cfg resolveConfig 的成功结果（有 serverTools 的话一并带上）
+ * @param {object} cfg resolveConfig 的成功结果
  * @param {object[]} input 内部消息
- * @param {object[]|undefined} tools 可以让模型调用的工具
+ * @param {{tools?:object[],serverTools?:object[],system?:string}} options 工具与可选系统提示词覆盖
  * @param {() => number} left 还剩多少秒
- * @param {string} [system] 覆盖系统提示词（视觉智能用自己的）
  * @returns {Promise<{text:string,toolCalls:object[],annotations?:object[]}>} 模型的回答
  */
-async function askModel(cfg, input, tools, left, system) {
-	const { serverTools } = cfg;
+async function askModel(cfg, input, { tools, serverTools, system }, left) {
 	const steps = [{ tools, serverTools }];
 	if (tools && serverTools) steps.push({ tools });
 	if (tools || serverTools) steps.push({});
@@ -148,7 +146,7 @@ async function see(cfg, messages, started) {
 	if (!cfg.vision) return { ok: false, kind: "text", text: noVisionText(cfg), error: "当前模型不支持识图" };
 	const left = () => secondsLeft(started, cfg.timeout);
 	try {
-		const reply = await askModel(cfg, messages, undefined, left, cfg.visionPrompt);
+		const reply = await askModel(cfg, messages, { serverTools: cfg.serverTools, system: cfg.visionPrompt }, left);
 		const text = reply.text.trim();
 		return text ? { ok: true, kind: "text", text, ...(reply.annotations && { annotations: reply.annotations }) } : failure(cfg, "模型没有返回内容。");
 	} catch (error) {
@@ -167,10 +165,17 @@ async function converse(cfg, messages, started) {
 	const left = () => secondsLeft(started, cfg.timeout);
 	const input = cfg.vision ? messages : stripImages(messages);
 	const fail = reason => failure(cfg, reason);
+	const canDraw = cfg.image?.ok === true;
+	const split = Boolean(cfg.toolsExclusive && canDraw && cfg.serverTools);
+	const wantDraw = split && isDrawIntent(messages);
+	const tools = canDraw && (!split || wantDraw) ? [IMAGE_TOOL] : undefined;
+	const serverTools = split && wantDraw ? undefined : cfg.serverTools;
+	const system = split && !wantDraw && cfg.system === defaultSystemPrompt(true) ? defaultSystemPrompt(false) : undefined;
+	if (wantDraw) log.info("画图意图：本次暂停联网搜索，改用画图工具");
 
 	let reply;
 	try {
-		reply = await askModel(cfg, input, cfg.image?.ok ? [IMAGE_TOOL] : undefined, left);
+		reply = await askModel(cfg, input, { tools, serverTools, system }, left);
 	} catch (error) {
 		return failure(cfg, reasonOf(error), imageHint(error));
 	}

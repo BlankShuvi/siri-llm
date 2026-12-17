@@ -40,6 +40,52 @@ export function sourceImages(messages) {
 /** 这个绘图服务商能不能基于原图改图（Gemini、ChatGPT、Grok 的官方地址），要和 buildImageRequest 里的分支一致 */
 export const canEditImages = ({ baseURL }) => isGeminiURL(baseURL) || isOpenAIURL(baseURL) || isXAIURL(baseURL);
 
+/** 明确的画图 / 改图意图（用字符串拼正则，保证打包产物全是 ASCII） */
+const DRAW_DIRECT = new RegExp(
+	[
+		"(?:^|[\\s，,。！？!?:：]|帮我|给我|替我|请|麻烦|帮|想|要|再|重新|重|继续|接着)(?:画|重画)(?![质面师家廊展册报皮饼蛇龙地押句等外])",
+		"重绘|改图|修图|生图|出图|配图|制图|绘图|文生图|图生图|p图|抠图|换背景|换风格|转风格|换画风|改画风|转画风|换头像|换壁纸|换一张图|再来一张图",
+		"(?:生成|创作|设计|绘制|做|来)(?:一|两|三|几|张|幅|个|份|套)?[^\\s，,。！？!?]{0,12}(?:图片|图像|照片|壁纸|头像|海报|插画|封面|图标|表情包|漫画|油画|水彩画|素描|国画|logo)",
+		"\\b(?:draw|paint|sketch|illustrate|redraw|repaint|photoshop)\\b",
+		"\\b(?:generate|create|make|render|edit|modify|restyle)\\s+(?:an?\\s+|the\\s+|this\\s+|that\\s+|another\\s+|new\\s+)?(?:\\w+\\s+){0,3}(?:image|picture|photo|pic|art|artwork|illustration|wallpaper|avatar|poster|logo|icon|drawing|portrait)\\b",
+		"\\b(?:change|replace|remove|erase)\\s+(?:the\\s+)?(?:background|style)\\b",
+	].join("|"),
+	"i",
+);
+
+/** 对话里已有照片或刚生成过图时，追问修改说法也按改图处理 */
+const EDIT_FOLLOWUP = new RegExp(
+	[
+		"改(?:成|为|一下|一改|改|动)|换(?:成|个|一|上|掉|背景|风格|颜色|衣服|发型|姿势|表情|场景)",
+		"变(?:成|为|得更|亮|暗|胖|瘦|大|小|萌|酷)|加(?:上|入|个|一|点|些|滤镜)|戴(?:上|个|副|顶)|穿(?:上|个|件)",
+		"(?:去|删|抹|消|移)(?:掉|除)|替换|修改|修一下|调(?:整|亮|暗|色)|亮一点|暗一点|虚化|再来一张|重来|换一张|重做",
+		"(?:卡通|动漫|二次元|水彩|油画|素描|像素|写实|复古|胶片|赛博朋克|吉卜力|皮克斯|宫崎骏)(?:风|风格|化|版)",
+		"\\b(?:add|put|wear|wearing|remove|delete|erase|replace|change|turn|convert|make\\s+(?:it|the)|brighter|darker|another\\s+one|try\\s+again)\\b",
+		"\\b(?:cartoon|anime|watercolor|cyberpunk|ghibli|pixar)\\s+style\\b",
+	].join("|"),
+	"i",
+);
+
+/**
+ * 判断这条对话是不是画图或改图请求：用于 DeepSeek / Gemini 等联网搜索与函数工具互斥的场景，
+ * 让同一套配置里「问新闻自动联网、画图/改图自动切画图」，无需手动开关联网搜索。
+ * @param {{role:string,parts:object[]}[]} messages 内部消息
+ * @returns {boolean} 是否应切到画图模式
+ */
+export function isDrawIntent(messages) {
+	const latest = messages.at(-1);
+	if (!latest || latest.role !== "user") return false;
+	const text = latest.parts
+		.filter(part => part.type === "text" && !part.text.startsWith("[图片："))
+		.map(part => part.text)
+		.join(" ")
+		.trim();
+	if (!text) return false;
+	if (DRAW_DIRECT.test(text)) return true;
+	const hasVisual = messages.some(message => message.parts.some(part => part.type === "image" || part.type === "image_ref"));
+	return hasVisual && EDIT_FOLLOWUP.test(text);
+}
+
 /** 让对话模型决定「要不要画图/改图、怎么画」的工具。模型调用它，脚本再去请求画图或改图接口 */
 export const IMAGE_TOOL = {
 	name: "generate_image",

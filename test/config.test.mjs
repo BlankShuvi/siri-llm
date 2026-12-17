@@ -135,33 +135,38 @@ test("resolveConfig：WebSearch 只认 1；官方五家及 Responses / Claude �
 
 	for (const model of ["deepseek-v4-pro", "deepseek-chat", "deepseek-flash-x"]) assert.equal(ds({ WebSearch: "1", DeepSeekModel: model }).serverTools, undefined, model);
 
-	// 内置 Grok / OpenAI（Responses）、Claude 支持联网且与画图共存；内置 Gemini（原生）支持联网且与画图互斥
-	for (const [provider, key, tools, canDraw] of [
-		["grok", "GrokKey", RESPONSES_WEB_TOOLS, true],
-		["openai", "OpenAIKey", RESPONSES_WEB_TOOLS, true],
-		["claude", "ClaudeKey", ANTHROPIC_WEB_TOOLS, true],
-		["gemini", "GeminiKey", GEMINI_WEB_TOOLS, false],
+	// 内置 Grok / OpenAI（Responses）、Claude 支持联网且与画图同请求共存；内置 Gemini（原生）保留画图配置并标记 toolsExclusive 按意图自动切换
+	for (const [provider, key, tools, exclusive] of [
+		["grok", "GrokKey", RESPONSES_WEB_TOOLS, false],
+		["openai", "OpenAIKey", RESPONSES_WEB_TOOLS, false],
+		["claude", "ClaudeKey", ANTHROPIC_WEB_TOOLS, false],
+		["gemini", "GeminiKey", GEMINI_WEB_TOOLS, true],
 	]) {
 		const cfg = resolveConfig({ Provider: provider, [key]: "k", WebSearch: "1", ...draw });
 		assert.deepEqual(cfg.serverTools, tools, provider);
-		assert.equal(Boolean(cfg.image?.ok), canDraw, provider);
+		assert.equal(cfg.image.ok, true, provider);
+		assert.equal(Boolean(cfg.toolsExclusive), exclusive, provider);
 	}
 
 	assert.equal(resolveConfig({ Provider: "relay", RelayURL: "https://a.com/v1", RelayModel: "m", WebSearch: "1" }).serverTools, undefined);
 	const relayResp = resolveConfig({ Provider: "relay", RelayURL: "https://a.com/v1", RelayFormat: "responses", RelayModel: "gpt-6.2-sol", WebSearch: "1", ImageProvider: "relay", ImageModel: "gpt-image-2" });
 	assert.deepEqual(relayResp.serverTools, RESPONSES_WEB_TOOLS);
 	assert.equal(relayResp.image.ok, true, "Responses 联网与画图可共存");
+	assert.equal(relayResp.toolsExclusive, undefined);
 	assert.deepEqual(relayResp.image.extra, { output_format: "jpeg" }, "中转 gpt-image 默认 JPEG");
 	assert.deepEqual(relayResp.image.optionalExtra, ["output_format"], "这是默认值，上游不认时 generateImage 会去掉它重试");
 
 	const relayGemini = resolveConfig({ Provider: "relay", RelayURL: "https://a.com/v1", RelayFormat: "anthropic", RelayModel: "gemini-4-hydrogen-high", WebSearch: "1", ImageProvider: "relay", ImageModel: "gemini-nano-banana-3" });
 	assert.deepEqual(relayGemini.serverTools, ANTHROPIC_WEB_TOOLS);
-	assert.equal(relayGemini.image, null, "Gemini 经 Claude 接口联网时不能混画图工具");
+	assert.equal(relayGemini.image.ok, true, "保留绘图配置，对话时按意图自动切换");
+	assert.equal(relayGemini.toolsExclusive, true, "Gemini 经 Claude 接口联网时标记工具互斥");
 
-	// DeepSeek 联网工具不能和画图工具一起发：打开后 image 是 null，内置提示词也不再说能画图
+	// DeepSeek 联网工具不能和画图工具一起发：保留 image 配置并标记 toolsExclusive，由 converse 按意图自动切换
 	assert.equal(ds(draw).image.ok, true);
-	assert.equal(ds({ ...draw, WebSearch: "1" }).image, null);
-	assert.equal(ds({ ...draw, WebSearch: "1" }).system, defaultSystemPrompt(false));
+	const dsWebDraw = ds({ ...draw, WebSearch: "1" });
+	assert.equal(dsWebDraw.image.ok, true);
+	assert.equal(dsWebDraw.toolsExclusive, true);
+	assert.equal(dsWebDraw.system, defaultSystemPrompt(true));
 	assert.equal(ds({ ...draw, WebSearch: "1", DeepSeekModel: "deepseek-v4-pro" }).image.ok, true, "这个型号用不了联网，画图照旧");
 	assert.equal(resolveImageConfig({ ...draw, Provider: "deepseek", DeepSeekKey: "k", WebSearch: "1" }).ok, true, "resolveImageConfig 不管联网");
 });
