@@ -44,7 +44,8 @@ src/web-style.mjs    设置面板的样式（高斯模糊 / 简约两套主题�
 src/web-icon.mjs     设置面板的应用图标（浅色 / 深色两张，data URI）
 src/settings.mjs     面板里保存的设置，和模块参数合并
 src/settings-rules.mjs  面板提交的值的校验规则（每个模块参数一条）
-src/models.mjs       向服务商要模型列表
+src/models.mjs       向服务商要模型列表（并提取接口返回的思考能力元数据）
+src/thinking.mjs     各主流对话与绘图模型的官方思考档位清单、API 能力解析与按协议映射请求体（未知模型在面板里切换为手填输入框）
 src/test-model.mjs   测试模型（Surge 面板和设置面板共用）
 src/now.mjs          「当前时间」说明
 src/compose.mjs      创作（写作工具里的「撰写」）：内置提示词、输出格式、把回答拆成正文和三条建议

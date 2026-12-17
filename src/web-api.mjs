@@ -9,13 +9,14 @@ import { CUSTOM_FIELDS, FORMATS, MAX_CUSTOM, TEMPLATES, customName, parseIds, pa
 import { describeFeatures } from "./features.mjs";
 import { generateImage, inspectImage } from "./image.mjs";
 import { failureText } from "./llm.mjs";
-import { isChatModel, listModels } from "./models.mjs";
+import { isChatModel, listModelsWithMeta } from "./models.mjs";
 import { describeEntry, describeTest } from "./panel.mjs";
 import { DEFAULT_PROVIDER, PROVIDERS, resolveProviderName } from "./providers.mjs";
 import { clearSettings, loadArgs, readSettings, saveSettings } from "./settings.mjs";
 import { isSettingName, normalizeValues } from "./settings-rules.mjs";
 import { readState, recordTest, resetStats } from "./state.mjs";
 import { testModel } from "./test-model.mjs";
+import { THINKING_CATALOG } from "./thinking.mjs";
 import { isGeminiURL } from "./urls.mjs";
 import { DEFAULT_VISION_PROMPT } from "./vision.mjs";
 
@@ -143,6 +144,7 @@ export function buildView() {
 		formats: FORMATS,
 		customFields: CUSTOM_FIELDS,
 		templates: TEMPLATES,
+		thinkingCatalog: THINKING_CATALOG,
 		features,
 		stats,
 		history: records.map(describeEntry),
@@ -235,8 +237,9 @@ async function models({ values, target }) {
 		if (!source.ok) return { ok: false, error: plain(source.error) };
 	}
 	try {
-		const all = await listModels(source, { timeout: WAIT.models });
-		return target === "image" ? { ok: true, models: all, hidden: [] } : { ok: true, models: all.filter(isChatModel), hidden: all.filter(id => !isChatModel(id)) };
+		const { models: all, meta } = await listModelsWithMeta(source, { timeout: WAIT.models });
+		const extra = Object.keys(meta).length > 0 ? { meta } : {};
+		return target === "image" ? { ok: true, models: all, hidden: [], ...extra } : { ok: true, models: all.filter(isChatModel), hidden: all.filter(id => !isChatModel(id)), ...extra };
 	} catch (error) {
 		return { ok: false, error: failureText(error) };
 	}
