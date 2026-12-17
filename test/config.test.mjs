@@ -228,8 +228,13 @@ test("画图配置：留空就是不画；各家的默认模型和额外参数�
 	assert.deepEqual(resolveConfig({ ...chat, ImageProvider: "openai", ImageModel: "some-other-image" }).image.extra, {}, "不是 gpt-image 系列就不带 output_format");
 
 	const gemini = resolveConfig({ ...chat, ImageProvider: "gemini" }).image;
-	assert.deepEqual([gemini.baseURL, gemini.key, gemini.model, gemini.extra], ["https://generativelanguage.googleapis.com/v1beta", "m", "gemini-nano-banana-3", {}], "Gemini 画图走原生接口，不再带 OpenAI 风格的参数");
-	assert.equal(resolveConfig({ ...chat, ImageProvider: "gemini", ImageModel: "gemini-3.1-flash-image" }).image.model, "gemini-3.1-flash-image");
+	assert.deepEqual(
+		[gemini.baseURL, gemini.key, gemini.model, gemini.extra, gemini.optionalExtra],
+		["https://generativelanguage.googleapis.com/v1beta", "m", "gemini-nano-banana-3", { thinkingConfig: { thinkingLevel: "MINIMAL" } }, ["thinkingConfig"]],
+		"Gemini Nano Banana 3 默认降思考到 MINIMAL 提速，上游不认时自动去掉重试",
+	);
+	assert.deepEqual(resolveConfig({ ...chat, ImageProvider: "gemini", ImageModel: "gemini-3.1-flash-image" }).image.extra, { thinkingConfig: { thinkingLevel: "MINIMAL" } });
+	assert.deepEqual(resolveConfig({ ...chat, ImageProvider: "gemini", ImageModel: "gemini-2.5-flash-image" }).image.extra, {}, "Gemini 2.5 绘图不带 thinkingLevel");
 });
 
 test("画图配置：Imagen 已从 Gemini API 下线，配了就直说该换什么；地址不是 Google 的不拦", () => {

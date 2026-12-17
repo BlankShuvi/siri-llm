@@ -448,7 +448,10 @@ test("画图：Gemini 走原生 :generateContent（不再发 /images/generations
 	assert.deepEqual([draw[0].method, draw[0].url], ["POST", "/v1beta/models/gemini-nano-banana-3:generateContent"]);
 	assert.equal(draw[0].headers["x-goog-api-key"], "AIza-g");
 	assert.equal(draw[0].headers.authorization, undefined);
-	assert.deepEqual(draw[0].body, { contents: [{ role: "user", parts: [{ text: PENGUIN.prompt }] }], generationConfig: { responseModalities: ["IMAGE"] } });
+	assert.deepEqual(draw[0].body, {
+		contents: [{ role: "user", parts: [{ text: PENGUIN.prompt }] }],
+		generationConfig: { responseModalities: ["IMAGE"], thinkingConfig: { thinkingLevel: "MINIMAL" } },
+	});
 
 	assert.match(imageUrlOf(frames), new RegExp(`^https://${IMAGE_HOST.replaceAll(".", "\\.")}${IMAGE_PATH}[0-9a-f]{32}\\.jpg$`));
 	assert.equal(json.content, PENGUIN.caption);

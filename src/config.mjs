@@ -91,9 +91,15 @@ export const IMAGE_PROVIDERS = Object.keys(PROVIDERS).filter(name => PROVIDERS[n
 /** Imagen 已从 Gemini API 下线，发过去只会 404；Google 的地址配了 imagen 模型时，直接说明该换什么 */
 const imagenGone = (baseURL, model) => (isGeminiURL(baseURL) && /^(?:models\/)?imagen/i.test(model) ? "Imagen 系列已经从 Gemini API 下线，请把绘图模型（ImageModel）改成 gemini-nano-banana-3。" : "");
 
-/** 画图请求的额外参数：gpt-image 默认要 JPEG。官方预设自带；中转和自定义服务商是默认值（记在 optionalExtra），上游不认时 generateImage 会去掉它重试 */
+/** 画图请求的额外参数：gpt-image 默认要 JPEG；Gemini 3 / Nano Banana 3 绘图默认降思考到 MINIMAL 提速。均为 optionalExtra，上游不认时 generateImage 会去掉重试 */
 function imageExtra(baseURL, model, own = {}) {
-	const soft = !isGeminiURL(baseURL) && /^gpt-image/i.test(model) && !("output_format" in own) ? { output_format: "jpeg" } : {};
+	const soft = isGeminiURL(baseURL)
+		? /^(?:models\/)?(?:gemini-nano-banana-3|gemini-3(?:\.\d+)?-.*image)/i.test(model) && !("thinkingConfig" in own)
+			? { thinkingConfig: { thinkingLevel: "MINIMAL" } }
+			: {}
+		: /^gpt-image/i.test(model) && !("output_format" in own)
+			? { output_format: "jpeg" }
+			: {};
 	return { extra: { ...soft, ...own }, ...(Object.keys(soft).length > 0 && { optionalExtra: Object.keys(soft) }) };
 }
 

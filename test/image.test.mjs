@@ -333,7 +333,7 @@ test("isDrawIntent：识别直接画图与带图/连续改图意图，不误判�
 		{ role: "user", parts: [{ type: "text", text: "画一只橘猫" }] },
 		{ role: "assistant", parts: [{ type: "text", text: "画好了" }, { type: "image_ref", id: "a", mime: "image/jpeg" }] },
 	];
-	for (const text of ["给它戴上墨镜", "把背景换成雪山", "改成动漫风", "去掉右边的杂物", "换一张", "put sunglasses on it"]) {
+	for (const text of ["给它戴上墨镜", "给他带上墨镜", "把背景换成雪山", "改成动漫风", "去掉右边的杂物", "换一张", "put sunglasses on it"]) {
 		assert.equal(isDrawIntent([...afterGen, { role: "user", parts: [{ type: "text", text }] }]), true, text);
 	}
 	for (const text of ["橘猫一般吃什么", "今天天气怎么样", "这是什么动漫角色"]) {
@@ -356,6 +356,8 @@ test("buildImageRequest（改图）：Gemini 带 inlineData，OpenAI / Grok 走 
 		contents: [{ role: "user", parts: [{ inlineData: { mimeType: "image/jpeg", data: "QUJD" } }, { inlineData: { mimeType: "image/png", data: "REVG" } }, { text: "change background to beach" }] }],
 		generationConfig: { responseModalities: ["IMAGE"] },
 	});
+	const gemFast = buildImageRequest({ ...geminiCfg(), extra: { thinkingConfig: { thinkingLevel: "MINIMAL" } } }, "add sunglasses", [photo1]);
+	assert.deepEqual(JSON.parse(gemFast.body).generationConfig, { responseModalities: ["IMAGE"], thinkingConfig: { thinkingLevel: "MINIMAL" } });
 
 	const oai = buildImageRequest({ baseURL: "https://api.openai.com/v1", key: "sk-o", model: "gpt-image-2.6-flare", extra: { output_format: "jpeg" } }, "add sunglasses", [photo1]);
 	assert.equal(oai.url, "https://api.openai.com/v1/images/edits");

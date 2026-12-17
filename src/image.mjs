@@ -57,7 +57,7 @@ const DRAW_DIRECT = new RegExp(
 const EDIT_FOLLOWUP = new RegExp(
 	[
 		"改(?:成|为|一下|一改|改|动)|换(?:成|个|一|上|掉|背景|风格|颜色|衣服|发型|姿势|表情|场景)",
-		"变(?:成|为|得更|亮|暗|胖|瘦|大|小|萌|酷)|加(?:上|入|个|一|点|些|滤镜)|戴(?:上|个|副|顶)|穿(?:上|个|件)",
+		"变(?:成|为|得更|亮|暗|胖|瘦|大|小|萌|酷)|加(?:上|入|个|一|点|些|滤镜)|[戴带](?:上|个|副|顶)|穿(?:上|个|件)",
 		"(?:去|删|抹|消|移)(?:掉|除)|替换|修改|修一下|调(?:整|亮|暗|色)|亮一点|暗一点|虚化|再来一张|重来|换一张|重做",
 		"(?:卡通|动漫|二次元|水彩|油画|素描|像素|写实|复古|胶片|赛博朋克|吉卜力|皮克斯|宫崎骏)(?:风|风格|化|版)",
 		"\\b(?:add|put|wear|wearing|remove|delete|erase|replace|change|turn|convert|make\\s+(?:it|the)|brighter|darker|another\\s+one|try\\s+again)\\b",
@@ -118,7 +118,7 @@ export function buildImageRequest(image, prompt, images = []) {
 		return {
 			url: `${GEMINI_ROOT}/models/${encodeURIComponent(image.model.replace(/^models\//, ""))}:generateContent`,
 			headers: mergeHeaders({ ...headers, ...(image.key && { "x-goog-api-key": image.key }) }, image.headers),
-			body: JSON.stringify({ contents: [{ role: "user", parts }], generationConfig: { responseModalities: ["IMAGE"] } }),
+			body: JSON.stringify({ contents: [{ role: "user", parts }], generationConfig: { responseModalities: ["IMAGE"], ...image.extra } }),
 		};
 	}
 	const auth = mergeHeaders({ ...headers, ...(image.key && { Authorization: `Bearer ${image.key}` }) }, image.headers);
