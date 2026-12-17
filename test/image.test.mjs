@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { surge } from "./surge-global.mjs";
 import { bytesToBase64 } from "../src/bytes.mjs";
 import { IMAGE_HOST, IMAGE_PATH } from "../src/constants.mjs";
-import { MAX_EDIT_IMAGES, MAX_IMAGE_BYTES, buildImageRequest, canEditImages, generateImage, inspectImage, isDrawIntent, parseImageResponse, publishImage, sourceImages } from "../src/image.mjs";
+import { MAX_EDIT_IMAGES, MAX_IMAGE_BYTES, buildImageRequest, canEditImages, generateImage, inspectImage, parseImageResponse, publishImage, sourceImages } from "../src/image.mjs";
 import { loadImage } from "../src/state.mjs";
 import { fakeJpeg, fakePng, reply, startFakeProvider, startUpstream, stubHttp } from "./helpers.mjs";
 
@@ -319,30 +319,6 @@ test("sourceImages：只取最近一条带照片的消息且上限 4 张", () =>
 		{ role: "assistant", parts: [{ type: "text", text: "过期图" }, { type: "image_ref", id: "00000000000000000000000000000000", mime: "image/jpeg" }] },
 	];
 	assert.deepEqual(sourceImages(evicted), [{ mime: "image/jpeg", data: "DATA9" }]);
-});
-
-test("isDrawIntent：识别直接画图与带图/连续改图意图，不误判普通问答和识图提问", () => {
-	const say = text => [{ role: "user", parts: [{ type: "text", text }] }];
-	for (const text of ["画一只橘猫", "帮我画个赛博朋克头像", "生成一张雪山壁纸", "换背景", "再画一张", "draw a cute cat", "generate a minimalist logo"]) {
-		assert.equal(isDrawIntent(say(text)), true, text);
-	}
-	for (const text of ["今天有什么重要科技新闻", "画蛇添足是什么意思", "这幅画是谁画的", "iPhone 17 的画质怎么样", "帮我规划一下行程", "给我戴上墨镜"]) {
-		assert.equal(isDrawIntent(say(text)), false, text);
-	}
-	const afterGen = [
-		{ role: "user", parts: [{ type: "text", text: "画一只橘猫" }] },
-		{ role: "assistant", parts: [{ type: "text", text: "画好了" }, { type: "image_ref", id: "a", mime: "image/jpeg" }] },
-	];
-	for (const text of ["给它戴上墨镜", "给他带上墨镜", "把背景换成雪山", "改成动漫风", "去掉右边的杂物", "换一张", "put sunglasses on it"]) {
-		assert.equal(isDrawIntent([...afterGen, { role: "user", parts: [{ type: "text", text }] }]), true, text);
-	}
-	for (const text of ["橘猫一般吃什么", "今天天气怎么样", "这是什么动漫角色"]) {
-		assert.equal(isDrawIntent([...afterGen, { role: "user", parts: [{ type: "text", text }] }]), false, text);
-	}
-	const withPhoto = text => [{ role: "user", parts: [{ type: "image", mime: "image/jpeg", data: "AA" }, { type: "text", text }] }];
-	assert.equal(isDrawIntent(withPhoto("这个大概多少钱")), false);
-	assert.equal(isDrawIntent(withPhoto("这是什么动漫周边")), false);
-	assert.equal(isDrawIntent(withPhoto("把背景换成海边")), true);
 });
 
 test("buildImageRequest（改图）：Gemini 带 inlineData，OpenAI / Grok 走 JSON 版 /images/edits，普通中转直接报错", () => {

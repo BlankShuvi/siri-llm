@@ -169,7 +169,7 @@ Surge、Loon、Quantumult X、Stash、Shadowrocket 通用：把 Siri 的通用�
 - 对话模型要支持工具调用（这几家的官方接口都支持，中转要看它背后接的模型）。不支持时，脚本会去掉工具再试一次，这时只能聊天、不能画图。
 - 内置官方 ChatGPT 已直接走 OpenAI Responses 接口，`gpt-6-luna`、`gpt-6.2-sol` 等型号均可直接带画图和联网工具；如果通过中转或自定义服务商使用 `gpt-6.2-sol`，请选择 OpenAI Responses 格式。
 - Claude、DeepSeek 自己不能画图，可以用它们对话、用别家画图。
-- DeepSeek、内置 Gemini（原生 Google Search）以及经 Claude 接口调 Gemini 打开[联网搜索](#联网搜索)后，单次请求不能同时携带搜索和画图工具，脚本会按提问意图自动切换（画图或改图时切到画图，其余问题照常联网）；内置 ChatGPT / Grok（Responses 格式）与 Claude 模型可直接同请求共存。
+- DeepSeek、内置 Gemini（原生 Google Search）以及经 Claude 接口调 Gemini 打开[联网搜索](#联网搜索)后，单次请求不能同时携带搜索和画图工具，由模型在首轮自动判断并切换（画图或改图直接生图，需要实时信息再切服务端联网搜索）；内置 ChatGPT / Grok（Responses 格式）与 Claude 模型可直接同请求共存。
 - 本地最多保留最近 5 张图（合计约 18 MB 以内），单张不能超过 9 MB。
 - 画图比对话慢，建议 `Timeout` 设到 60 秒以上。对话和画图共用这一个时间额度；画图的生成和下载加起来不超过它。
 - 要让 Surge 能拦下图片请求，模块会把 `yabuli-sh-prod.oss-cn-shanghai.aliyuncs.com` 加进 MITM 主机名。千问真实生成的图片路径不一样，不会被拦。
@@ -184,9 +184,9 @@ Surge、Loon、Quantumult X、Stash、Shadowrocket 通用：把 Siri 的通用�
 
 - 支持以下配置：
   - **OpenAI / Grok Responses 格式**（内置 ChatGPT、内置 Grok、中转选 `responses` 或自定义服务商选 OpenAI Responses）：自动带上 `{"type": "web_search"}`，可与画图同时使用。
-  - **Gemini 原生格式**（内置 Gemini，走 `:generateContent`）：自动带上 `{"google_search": {}}`；与画图按意图自动切换（画图或改图时暂停联网）。
-  - **Claude 格式**（内置 Claude、中转选 `anthropic` 或自定义服务商选 Claude 格式）：自动带上 `web_search_20250305`。Claude 模型可与画图同请求共存；若经兼容中转在 Claude 格式下调用 Gemini（映射为 Google Search），与画图按意图自动切换。
-  - **DeepSeek 的 `deepseek-flash`**：带上 `deepseek_web_search` 与 `deepseek_read_url` 两个工具，关闭思考，与画图按意图自动切换（上游限制原因见[已知限制](#已知限制)）。
+  - **Gemini 原生格式**（内置 Gemini，走 `:generateContent`）：自动带上 `{"google_search": {}}`；与画图由模型自动切换。
+  - **Claude 格式**（内置 Claude、中转选 `anthropic` 或自定义服务商选 Claude 格式）：自动带上 `web_search_20250305`。Claude 模型可与画图同请求共存；若经兼容中转在 Claude 格式下调用 Gemini（映射为 Google Search），与画图由模型自动切换。
+  - **DeepSeek 的 `deepseek-flash`**：带上 `deepseek_web_search` 与 `deepseek_read_url` 两个工具，关闭思考，与画图由模型自动切换（上游限制原因见[已知限制](#已知限制)）。
 - 回答下面附来源卡片。模块把各家返回的引用（`message.annotations`、Responses `annotations`、xAI 顶层 `citations`、Gemini `groundingMetadata.groundingChunks`、Anthropic `citations` 及 `web_search_tool_result`）统一转成千问的 `url_citation`：同一个网址只留一条，只收 http(s) 开头的，最多 20 条。
 - 用于 Siri 对话、视觉智能（及面板测试）；写作工具不联网。
 - 上游拒绝工具时一级一级去掉再试：联网和画图都开着，先只去掉联网（画图照旧，这次回答不联网），还被拒才全去掉（只能聊天）。Claude 的管理员关了联网搜索时也这样处理，日志里有说明。
