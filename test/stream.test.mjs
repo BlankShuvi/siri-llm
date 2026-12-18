@@ -317,6 +317,16 @@ test("设置面板「流式输出」卡片：测试流式（含受限地区提�
 	await panel.settle();
 	assert.equal(panel.input("流式输出", "访问令牌").attrs.placeholder, "已填写 secr…9999");
 	assert.ok(!panel.dump().includes("secret-stream-tok-9999"), "页面不泄露流式令牌明文");
+
+	// TLS 握手失败（如新开通 workers.dev 证书签发中或未走代理）给出明确中文排查提示
+	const prevFetch = globalSurge.globals.$httpClient.get;
+	globalSurge.globals.$httpClient.get = (req, cb) => cb("Error Domain=LNGCDAsyncSocketTLSError Code=167773200 reasonText:ssl/tls alert handshake failure");
+	t.after(() => {
+		globalSurge.globals.$httpClient.get = prevFetch;
+	});
+	panel.button("测试流式").click();
+	await panel.settle();
+	assert.match(panel.section("流式输出").querySelector(".result").textContent, /TLS 握手失败.*workers\.dev/);
 });
 
 test("一键部署到 Cloudflare：自动查账号、开通子域、上传 Worker（含重试更新）并回填保存，不泄露 CF 令牌", async t => {
@@ -333,9 +343,33 @@ test("一键部署到 Cloudflare：自动查账号、开通子域、上传 Worke
 			res.writeHead(200, { "Content-Type": "application/json" });
 			return res.end(JSON.stringify({ ok: true, v: 1, region: "NRT", storage: "durable-object" }));
 		}
+		if (req.headers.authorization === "Bearer cf-ip-blocked-token-1234") {
+			res.writeHead(403, { "Content-Type": "application/json" });
+			return res.end(JSON.stringify({ success: false, errors: [{ code: 9109, message: "Cannot use the access token from location: 203.0.113.5" }] }));
+		}
+		if (req.headers.authorization === "Bearer cf-expired-token-123456") {
+			res.writeHead(200, { "Content-Type": "application/json" });
+			return res.end(JSON.stringify({ success: true, result: { status: "expired", expires_on: "2026-01-01T00:00:00Z" } }));
+		}
+		if (req.headers.authorization === "Bearer cf-future-token-1234567") {
+			res.writeHead(200, { "Content-Type": "application/json" });
+			return res.end(JSON.stringify({ success: true, result: { status: "active", not_before: "2099-01-01T00:00:00Z" } }));
+		}
+		if (req.headers.authorization === "Bearer cf-no-perm-token-123456") {
+			if (req.url === "/client/v4/user/tokens/verify") {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				return res.end(JSON.stringify({ success: true, result: { status: "active" } }));
+			}
+			res.writeHead(403, { "Content-Type": "application/json" });
+			return res.end(JSON.stringify({ success: false, errors: [{ code: 10000, message: "Authentication error" }] }));
+		}
 		if (req.headers.authorization !== "Bearer cf-live-secret-token-abcdef") {
 			res.writeHead(401, { "Content-Type": "application/json" });
 			return res.end(JSON.stringify({ success: false, errors: [{ code: 10000, message: "Authentication error" }] }));
+		}
+		if (req.url === "/client/v4/user/tokens/verify") {
+			res.writeHead(200, { "Content-Type": "application/json" });
+			return res.end(JSON.stringify({ success: true, result: { status: "active" } }));
 		}
 		if (req.url.startsWith("/client/v4/accounts?per_page=10")) {
 			res.writeHead(200, { "Content-Type": "application/json" });
@@ -376,10 +410,19 @@ test("一键部署到 Cloudflare：自动查账号、开通子域、上传 Worke
 	});
 	t.after(() => cf.close());
 
-	// 1) 无效令牌报错
-	const invalid = await deployCloudflareWorker({ cfToken: "bad-token-1234567890", cfApi: `${cf.url}/client/v4`, workerUrl: `${cf.url}/worker.js` });
-	assert.equal(invalid.ok, false);
-	assert.match(invalid.error, /无效或权限不足/);
+	// 1) 无效 / 过期 / 未生效 / IP 过滤 / 权限不足 各类报错清晰区分
+	const badCases = [
+		{ name: "无效或过期 401", token: "bad-token-1234567890", match: /无效或已过期.*Edit Cloudflare Workers/ },
+		{ name: "IP 过滤拦截", token: "cf-ip-blocked-token-1234", match: /IP 过滤拦截.*203\.0\.113\.5/ },
+		{ name: "令牌已过期", token: "cf-expired-token-123456", match: /已过期.*Edit Cloudflare Workers/ },
+		{ name: "未到生效时间", token: "cf-future-token-1234567", match: /未到生效时间/ },
+		{ name: "模板权限不足 403", token: "cf-no-perm-token-123456", match: /权限不足.*Edit Cloudflare Workers/ },
+	];
+	for (const item of badCases) {
+		const res = await deployCloudflareWorker({ cfToken: item.token, cfApi: `${cf.url}/client/v4`, workerUrl: `${cf.url}/worker.js` });
+		assert.equal(res.ok, false, item.name);
+		assert.match(res.error, item.match, item.name);
+	}
 
 	// 2) 全新账号首次部署（自动开通子域 + 绑定 SQLite DO + 自动生成 32 位随机访问令牌）
 	const first = await deployCloudflareWorker({ cfToken: "cf-live-secret-token-abcdef", cfApi: `${cf.url}/client/v4`, workerUrl: `${cf.url}/worker.js` });
@@ -405,7 +448,16 @@ test("一键部署到 Cloudflare：自动查账号、开通子域、上传 Worke
 	panel.go("设置");
 	panel.button("一键部署到 Cloudflare").click();
 	assert.ok(panel.sheet(), "弹出 Cloudflare 一键部署向导");
+	assert.match(panel.dump(), /Edit Cloudflare Workers/, "页面明确提示选择 Edit Cloudflare Workers 模板");
 	const inputs = panel.sheet().findAll(el => el.tagName === "INPUT");
+	// 失败场景：IP 过滤拦截在弹层与设置卡片均给出清晰报错
+	panel.type(inputs[0], "cf-ip-blocked-token-1234");
+	panel.button("开始部署并启用").click();
+	await panel.settle();
+	assert.ok(panel.sheet(), "失败时保留弹层让用户查看报错");
+	assert.match(panel.sheet().querySelector(".result").textContent, /IP 过滤拦截.*203\.0\.113\.5/);
+	assert.match(panel.section("流式输出").querySelector(".result").textContent, /IP 过滤拦截/);
+	// 换成有效令牌重试成功
 	panel.type(inputs[0], "cf-live-secret-token-abcdef");
 	panel.button("开始部署并启用").click();
 	await panel.settle();
