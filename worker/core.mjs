@@ -82,9 +82,9 @@ async function fetchUpstream(fetchImpl, req, { left, signal, keepSignal = false 
 				...(req.body !== undefined && { body: req.body }),
 				signal: gate.signal,
 			});
-			if (keepSignal && res.ok) return { res, clear: gate.clear };
+			if (keepSignal && res.ok) return { res, signal: gate.signal, clear: gate.clear };
 			gate.clear();
-			return { res, clear: () => {} };
+			return { res, signal: gate.signal, clear: () => {} };
 		} catch (error) {
 			gate.clear();
 			throw error;
@@ -313,18 +313,20 @@ export function createWorkerHandler({ store: defaultStore = createMemoryStore(),
 
 			const emitText = async text => {
 				if (!text) return;
+				const body = siri ? text : text.trimStart();
+				if (!body) return;
 				if (!siri) {
 					siri = createSiriResponse({ contentKey, model: modelEnd, shell });
 					await send(siri.start({ opened: true }));
 				}
-				if (savedText.length < MAX_SAVED_REPLY_CHARS) savedText += text;
-				const chars = Array.from(text);
+				if (savedText.length < MAX_SAVED_REPLY_CHARS) savedText += body;
+				const chars = Array.from(body);
 				if (chars.length <= SMOOTH_THRESHOLD || left() < MIN_SECONDS) {
-					await send(siri.delta(text));
+					await send(siri.delta(body));
 					return;
 				}
 				const step = Math.max(12, Math.ceil(chars.length / SMOOTH_MAX_SLICES));
-				const parts = splitText(text, step);
+				const parts = splitText(body, step);
 				for (let i = 0; i < parts.length; i++) {
 					if (closed || abort.signal.aborted) return;
 					await send(siri.delta(parts[i]));
@@ -351,7 +353,7 @@ export function createWorkerHandler({ store: defaultStore = createMemoryStore(),
 				);
 			};
 
-			const consumeStream = async (res, { holdToolText, isCompose, onText }) => {
+			const consumeStream = async (res, { holdToolText, isCompose, onText, signal }) => {
 				const ct = (res.headers.get("content-type") ?? "").toLowerCase();
 				if (ct.includes("application/json")) {
 					// 上游无视 stream:true 返回了完整 JSON：平稳兼容
@@ -377,22 +379,26 @@ export function createWorkerHandler({ store: defaultStore = createMemoryStore(),
 					if (!clean) return;
 					await onText(splitter ? splitter.push(clean) : clean);
 				};
-				await parseSSEStream(res.body, async ({ data }) => {
-					let json;
-					try {
-						json = JSON.parse(data);
-					} catch {
-						return;
-					}
-					const { text, hasToolCall } = parser.feed(json);
-					if (!text) return;
-					// 已经确认进入画图或路由联网工具调用时，模型附带的文字仅作保留，不抢先发文本 item
-					if (hasToolCall && !siri && holdToolText) {
-						savedText += text;
-						return;
-					}
-					await pushVisible(text);
-				});
+				await parseSSEStream(
+					res.body,
+					async ({ data }) => {
+						let json;
+						try {
+							json = JSON.parse(data);
+						} catch {
+							return;
+						}
+						const { text, hasToolCall } = parser.feed(json);
+						if (!text) return;
+						// 已经确认进入画图或路由联网工具调用时，模型附带的文字仅作保留，不抢先发文本 item
+						if (hasToolCall && !siri && holdToolText) {
+							savedText += text;
+							return;
+						}
+						await pushVisible(text);
+					},
+					{ signal },
+				);
 				const restThink = think.flush();
 				if (restThink) await onText(splitter ? splitter.push(restThink) : restThink);
 				let composeRefinements = null;
@@ -407,18 +413,20 @@ export function createWorkerHandler({ store: defaultStore = createMemoryStore(),
 
 			try {
 				await send(shell.opening());
-				// 追问且客户端未携带本地前文时，从加密短效存储取回历史上下文
+				// 追问且客户端未携带本地前文时，从加密短效存储取回历史上下文（3 秒上限，避免存储异常卡死）
 				if (session?.resumed && !hasHistory && session.id && sessionKey) {
-					const blob = await store.getText(`sess:${session.id}`).catch(() => null);
+					const blob = await Promise.race([store.getText(`sess:${session.id}`).catch(() => null), pause(3000).then(() => null)]);
 					const recalled = blob ? await decryptJson(blob, sessionKey) : null;
 					if (Array.isArray(recalled) && recalled.length > 0) messages = [...recalled, ...messages];
 				}
 
-				({ res: upstream, clear: clearUpstreamTimer } = await openUpstreamStream(fetchImpl, llm, messages, { tools, serverTools, left, signal: abort.signal }));
+				let upstreamSignal;
+				({ res: upstream, signal: upstreamSignal, clear: clearUpstreamTimer } = await openUpstreamStream(fetchImpl, llm, messages, { tools, serverTools, left, signal: abort.signal }));
 				let { toolCalls, annotations, composeRefinements } = await consumeStream(upstream, {
 					holdToolText: Boolean(tools),
 					isCompose: mode === "compose",
 					onText: emitText,
+					signal: upstreamSignal,
 				});
 
 				const drawCall = canDraw ? toolCalls.find(item => item.name === IMAGE_TOOL.name) : null;
@@ -450,12 +458,13 @@ export function createWorkerHandler({ store: defaultStore = createMemoryStore(),
 						}
 					} else {
 						const searchLlm = llm.searchSystem ? { ...llm, system: llm.searchSystem } : llm;
-						({ res: upstream, clear: clearUpstreamTimer } = await openUpstreamStream(fetchImpl, searchLlm, messages, { serverTools: llm.serverTools, left, signal: abort.signal }));
+						({ res: upstream, signal: upstreamSignal, clear: clearUpstreamTimer } = await openUpstreamStream(fetchImpl, searchLlm, messages, { serverTools: llm.serverTools, left, signal: abort.signal }));
 						if (!siri) savedText = "";
 						let needSep = Boolean(siri);
 						const second = await consumeStream(upstream, {
 							holdToolText: false,
 							isCompose: false,
+							signal: upstreamSignal,
 							onText: async text => {
 								if (needSep) {
 									needSep = false;
