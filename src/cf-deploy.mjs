@@ -1,16 +1,32 @@
 import { secondsLeft } from "./budget.mjs";
 import { randomHex } from "./bytes.mjs";
 import { USER_AGENT } from "./constants.mjs";
-import { fetch } from "./deps.mjs";
+import { Storage, fetch } from "./deps.mjs";
 import { failureText } from "./llm.mjs";
 
 const CF_API = "https://api.cloudflare.com/client/v4";
+const CF_TOKEN_KEY = "SiriLLMCfToken";
 const DEFAULT_SCRIPT_NAME = "siri-llm-stream";
 const DEFAULT_COMPAT_DATE = "2025-10-01";
 const MIN_WORKER_BYTES = 1024;
 const MAX_WORKER_BYTES = 512 * 1024;
 const MIN_STEP_SECONDS = 3;
 const TEMPLATE_HINT = "Edit Cloudflare Workers";
+
+/** 读取手机本地保存的 Cloudflare 部署令牌（仅面板部署使用，不进入对话脚本与日志） */
+export const readCfToken = () =>
+	String(Storage.getItem(CF_TOKEN_KEY, "") ?? "")
+		.trim()
+		.replace(/^Bearer\s+/i, "");
+
+/** 保存或清除本地 Cloudflare 部署令牌 */
+export const saveCfToken = token => {
+	const clean = String(token ?? "")
+		.trim()
+		.replace(/^Bearer\s+/i, "");
+	if (clean) Storage.setItem(CF_TOKEN_KEY, clean);
+	else Storage.removeItem(CF_TOKEN_KEY);
+};
 
 /** 默认的 Cloudflare Worker 单文件下载地址（构建时可随 SCRIPT_BASE 自动指向自己的 fork） */
 const DEFAULT_WORKER_URL =
