@@ -4,7 +4,7 @@ import { BLANK_REFINEMENTS, splitCompose } from "../src/compose.mjs";
 import { IMAGE_HOST, IMAGE_PATH, STREAM_PROTOCOL_VERSION, USER_AGENT } from "../src/constants.mjs";
 import { IMAGE_TOOL, MAX_EDIT_IMAGES, MAX_IMAGE_BYTES, buildImageRequest, canEditImages, inspectImage, parseImageResponse } from "../src/image.mjs";
 import { SEARCH_TOOL, UpstreamError, buildRequest, errorMessage, failureText, imageRejected, parseResponse, toolsRejected } from "../src/llm.mjs";
-import { IMAGE_GONE, SIRI_VISION_MODEL_ID, createSiriEnvelope, createSiriImageResponse, createSiriResponse, stripImages, userText } from "../src/siri.mjs";
+import { IMAGE_GONE, SIRI_VISION_MODEL_ID, createSiriEnvelope, createSiriImageResponse, createSiriResponse, splitText, stripImages, userText } from "../src/siri.mjs";
 import { visionSummary } from "../src/vision.mjs";
 import { createComposeSplitter, createThinkFilter, createUpstreamParser, parseSSEStream } from "./sse.mjs";
 import { IMAGE_TTL_SEC, SESSION_TTL_SEC, createMemoryStore, decryptJson, encryptJson, packImage, trimMessages, unpackImage } from "./store.mjs";
@@ -18,6 +18,14 @@ const MAX_SAVED_REPLY_CHARS = 32_000;
 /** 剩余时间低于该秒数不再发起重试或画图 */
 const MIN_SECONDS = 5;
 const MIN_RETRY_SECONDS = 10;
+/** 给代理往返与 siri.finish() 留出安全余量，避免客户端先于 Worker 硬切导致空白卡片 */
+const TIMEOUT_GRACE_SEC = 6;
+/** 上游思考/联网静默期定时发 SSE 注释保活，防止代理空闲断开 */
+const KEEPALIVE_MS = 8000;
+/** 粗分片模型（如 Gemini 每次 50-150 字）平滑微切片参数：单块最多拆 10 片，不拖慢总耗时 */
+const SMOOTH_THRESHOLD = 16;
+const SMOOTH_MAX_SLICES = 10;
+const SMOOTH_GAP_MS = 16;
 const BUSY_PAUSE_MS = 1000;
 const DROPPED = /\bEOF\b|connection reset|broken pipe|socket hang up|stream closed|unexpected end/i;
 const encoder = new TextEncoder();
@@ -57,7 +65,11 @@ function createTimeoutAbort(clientSignal, timeoutSec) {
 	};
 }
 
-const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+const pause = ms =>
+	new Promise(resolve => {
+		const timer = setTimeout(resolve, ms);
+		timer.unref?.();
+	});
 
 /** 发起上游请求：断流或 503 且剩余时间足够时重发一次；非流式返回时由调用方负责或响应结束后释放超时器 */
 async function fetchUpstream(fetchImpl, req, { left, signal, keepSignal = false }) {
@@ -255,8 +267,9 @@ export function createWorkerHandler({ store: defaultStore = createMemoryStore(),
 
 		const { feature = "chat", mode = "chat", contentKey = "content", session, sessionKey = "", hasHistory = false, continueUrl = "https://m.qianwen.com/", summary = "对话", llm, image } = env;
 		const timeoutSec = Math.min(110, Math.max(10, Number(env.timeout) || 60));
+		const streamBudget = Math.max(8, timeoutSec - TIMEOUT_GRACE_SEC);
 		const started = Date.now();
-		const left = () => secondsLeft(started, timeoutSec);
+		const left = () => secondsLeft(started, streamBudget);
 
 		const canDraw = feature === "chat" && image?.ok === true;
 		const split = Boolean(canDraw && llm.toolsExclusive && llm.serverTools);
@@ -273,8 +286,11 @@ export function createWorkerHandler({ store: defaultStore = createMemoryStore(),
 		}
 		writer.closed.catch(() => abort.abort());
 
+		let closed = false;
+		let lastWrite = Date.now();
 		const send = async text => {
-			if (!text || abort.signal.aborted) return;
+			if (!text || closed || abort.signal.aborted) return;
+			lastWrite = Date.now();
 			try {
 				await writer.write(encoder.encode(text));
 			} catch {
@@ -290,6 +306,10 @@ export function createWorkerHandler({ store: defaultStore = createMemoryStore(),
 			let clearUpstreamTimer = () => {};
 			let siri = null;
 			let savedText = "";
+			const keepalive = setInterval(() => {
+				if (!closed && Date.now() - lastWrite >= KEEPALIVE_MS) send(": keepalive\n\n");
+			}, KEEPALIVE_MS);
+			keepalive.unref?.();
 
 			const emitText = async text => {
 				if (!text) return;
@@ -298,7 +318,18 @@ export function createWorkerHandler({ store: defaultStore = createMemoryStore(),
 					await send(siri.start({ opened: true }));
 				}
 				if (savedText.length < MAX_SAVED_REPLY_CHARS) savedText += text;
-				await send(siri.delta(text));
+				const chars = Array.from(text);
+				if (chars.length <= SMOOTH_THRESHOLD || left() < MIN_SECONDS) {
+					await send(siri.delta(text));
+					return;
+				}
+				const step = Math.max(12, Math.ceil(chars.length / SMOOTH_MAX_SLICES));
+				const parts = splitText(text, step);
+				for (let i = 0; i < parts.length; i++) {
+					if (closed || abort.signal.aborted) return;
+					await send(siri.delta(parts[i]));
+					if (i < parts.length - 1 && left() >= MIN_SECONDS) await pause(SMOOTH_GAP_MS);
+				}
 			};
 
 			const emitError = async text => {
@@ -447,15 +478,19 @@ export function createWorkerHandler({ store: defaultStore = createMemoryStore(),
 				await send(siri.finish({ summary: finalSummary, rest, annotations, model: modelEnd }));
 				remember(savedText.trim());
 			} catch (error) {
-				const reason = reasonOf(error);
+				const rawReason = reasonOf(error);
+				const reason = /abort|超时/i.test(rawReason) ? "请求超时（可调大 Timeout 或降低思考强度）" : rawReason;
 				if (siri) {
 					await send(siri.delta(`\n\n[流式中断：${reason}]`));
 					const rest = mode === "compose" ? composeRest(BLANK_REFINEMENTS) : undefined;
 					await send(siri.finish({ summary: feature === "vision" ? visionSummary(savedText) : summary, rest, model: modelEnd }));
+					remember(savedText.trim());
 				} else {
 					await emitError(failureTextOf(llm, reason, imageHint(error)));
 				}
 			} finally {
+				closed = true;
+				clearInterval(keepalive);
 				clearUpstreamTimer();
 				request.signal?.removeEventListener("abort", onAbort);
 				upstream?.body?.cancel?.().catch(() => {});
