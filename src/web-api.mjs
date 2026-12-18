@@ -61,7 +61,7 @@ const DEFAULTS = {
 	RelayFormat: "openai",
 	WebSearch: "0",
 	Timeout: String(TIMEOUT.default),
-	EnableStream: "1",
+	EnableStream: "0",
 	AccountText: DEFAULT_ACCOUNT_TEXT,
 	LogLevel: "WARN",
 };
@@ -121,7 +121,7 @@ export function buildView() {
 	// 开关统一成 1 / 0（接管项没填、填空都是打开；联网搜索只有填 1 才是打开）
 	for (const item of features) values[item.arg] = item.enabled ? "1" : "0";
 	values.WebSearch = args.WebSearch === "1" ? "1" : "0";
-	values.EnableStream = args.EnableStream === "0" ? "0" : "1";
+	values.EnableStream = args.EnableStream === "1" ? "1" : "0";
 	const cfKey = readCfToken();
 	secrets.CloudflareToken = cfKey ? { hint: cfKey.length > 12 ? maskKey(cfKey) : "" } : null;
 	// 自定义服务商：编号清单和每一份的设置；密钥和上面一样，只给「有没有填」和遮住的样子
@@ -317,7 +317,7 @@ async function probeStreamHealth({ url, token, policy, timeout }) {
 	} catch (error) {
 		const raw = failureText(error);
 		const msg = /handshake failure|TLSError|SSL handshake|0A000410/i.test(raw)
-			? "TLS 握手失败：首次开通 workers.dev 证书约需 1-3 分钟生效，请稍后重试；也请确认 *.workers.dev 已走美/日/新代理节点且 CF 邮箱已验证。"
+			? "TLS 握手失败：新 workers.dev 证书约需 1-3 分钟，请稍后重试；确认 *.workers.dev 走美/日/新节点且 CF 邮箱已验证。"
 			: `连不上流式服务：${raw}`;
 		return { ok: false, ms: Date.now() - started, error: msg };
 	}
@@ -377,23 +377,23 @@ async function streamDeploy({ cfToken, accountId, scriptName, clearToken, values
 	if (!deployed.ok) return { ok: false, ms: Date.now() - started, error: deployed.error };
 
 	saveCfToken(resolvedToken);
-	saveSettings({ set: { EnableStream: "1", StreamURL: deployed.url, StreamToken: deployed.streamToken } });
 	const probe = await probeStreamHealth({ url: deployed.url, token: deployed.streamToken, policy: args.Policy, timeout: 6 });
+	saveSettings({ set: { ...(probe.ok && { EnableStream: "1" }), StreamURL: deployed.url, StreamToken: deployed.streamToken } });
 	const notes = [];
 	if (deployed.storage !== "durable-object") notes.push("已无状态部署（跨节点追问需开启 Durable Objects）。");
-	if (probe.ok) {
-		if (probe.warning) notes.push(probe.warning);
-	} else {
-		notes.push(`已部署并保存（${deployed.url}），域名生效需几秒，稍后点测试确认。`);
-	}
+	if (probe.ok && probe.warning) notes.push(probe.warning);
+	const view = buildView();
 	return {
 		ok: true,
+		tested: probe.ok,
+		enabled: view.values.EnableStream === "1",
 		url: deployed.url,
 		ms: Date.now() - started,
 		region: probe.ok ? probe.region : "",
 		storage: probe.ok ? probe.storage || deployed.storage : deployed.storage,
+		...(!probe.ok && { probeError: probe.error }),
 		...(notes.length && { warning: notes.join("\n") }),
-		view: buildView(),
+		view,
 	};
 }
 

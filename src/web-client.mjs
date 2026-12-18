@@ -869,10 +869,10 @@ export function client(boot) {
 	// ---------- 设置页 ----------
 
 	const streamCard = () => {
-		const on = val("EnableStream") !== "0";
+		const on = val("EnableStream") === "1";
 		const hasUrl = Boolean(val("StreamURL").trim());
 		const qx = tool === "Quantumult X";
-		const hint = qx ? "Quantumult X 仅支持本地非流式" : hasUrl ? (on ? "已开启流式输出" : "已暂停") : "配置 Worker 后可逐字输出";
+		const hint = qx ? "Quantumult X 仅本地非流式" : on && hasUrl ? "已开启" : hasUrl ? "已配置，未开启" : "默认关闭，配置后自动测试";
 		const rows = [
 			textRow({ title: "服务地址", name: "StreamURL", placeholder: "https://your-worker.workers.dev" }),
 			secretInputRow("访问令牌", "StreamToken", "选填"),
@@ -883,19 +883,21 @@ export function client(boot) {
 		else if (ui.streamResult) {
 			const res = ui.streamResult;
 			const meta = [res.ok ? "连通" : "失败", res.ms === undefined ? "" : seconds(res.ms), res.region ? "节点 " + res.region : "", res.storage ? "存储 " + res.storage : ""].filter(Boolean).join(SEP);
-			rows.push(resultRow({ ok: res.ok, meta, body: res.ok ? res.warning || "连通正常，可保存启用。" : res.error }));
+			const okBody = res.body || (on ? res.warning || "连通正常。" : [res.warning, "连通正常，开开关并保存启用。"].filter(Boolean).join("\n"));
+			rows.push(resultRow({ ok: res.ok, meta, body: res.ok ? okBody : res.error }));
 		}
 		return card(
 			{
 				title: "流式输出",
 				hint,
 				action: switchControl(on, "启用流式输出", next => {
+					if (next && !val("StreamURL").trim()) return toast("请先填服务地址或一键部署", "bad");
 					edit("EnableStream", next ? "1" : "0");
 					renderOne("stream");
 				}),
 			},
 			list(rows),
-			foot("填自建 Cloudflare / Vercel Worker 地址即可逐字显示，留空退回本地。\n密钥只存手机本地，追问上下文用本地密钥加密短存。"),
+			foot("默认关闭；部署或保存地址后自动测试，通过即自动开，未通过由你决定。密钥存本地。"),
 		);
 	};
 
@@ -1097,6 +1099,7 @@ export function client(boot) {
 	async function save() {
 		saving = true;
 		syncBar();
+		const verifyStream = ("StreamURL" in draft || "StreamToken" in draft) && !("EnableStream" in draft);
 		// 只在用户改了绘图模型、服务商或强度时，才把清理的空值保存到面板设置。
 		const imageChanged = ["ImageProvider", "ImageModel", "ImageThinkingLevel"].some(name => Object.hasOwn(draft, name));
 		const result = await api("save", { set: imageChanged ? draftWithImageThinking() : draft });
@@ -1110,7 +1113,8 @@ export function client(boot) {
 		ui.promptMode = {};
 		renderAll();
 		syncBar();
-		toast("已保存");
+		if (verifyStream && tool !== "Quantumult X" && view.values.StreamURL && view.values.EnableStream !== "1") await autoVerifyStream();
+		else toast("已保存");
 		refreshBalance();
 	}
 
@@ -1181,6 +1185,31 @@ export function client(boot) {
 		ui.streamResult = await api("stream-test", { values: draft });
 		ui.streamBusy = false;
 		renderOne("stream");
+	}
+
+	/** 手动保存流式地址/令牌后自动测一次连通：通过则自动打开开关，未通过保持关闭由用户决定 */
+	async function autoVerifyStream() {
+		ui.streamBusy = true;
+		ui.streamResult = null;
+		renderOne("stream");
+		const res = await api("stream-test", { values: {} });
+		ui.streamBusy = false;
+		if (!view) return;
+		if (res.ok && !("EnableStream" in draft) && !("StreamURL" in draft)) {
+			const enabled = await api("save", { set: { EnableStream: "1" } });
+			if (!view) return;
+			if (enabled.ok) {
+				view = enabled;
+				ui.streamResult = { ...res, body: [res.warning, "测试通过，已自动开启。"].filter(Boolean).join("\n") };
+				if (Object.keys(draft).length === 0) renderAll();
+				else renderOne("stream");
+				syncBar();
+				return toast("已通过测试并自动开启");
+			}
+		}
+		ui.streamResult = res.ok ? res : { ...res, error: res.error + "\n未自动开启，可重测或手动开开关。" };
+		renderOne("stream");
+		toast(res.ok ? "已保存" : "已保存，测试未通过（未开启）", res.ok ? "" : "bad");
 	}
 
 	async function clearStats() {
@@ -1320,14 +1349,14 @@ export function client(boot) {
 		const accountInput = h("input", { ...plain, placeholder: "留空自动获取" });
 		const statusBox = h("div", {});
 		const runBtn = button({
-			text: "开始部署并启用",
+			text: "开始部署并测试",
 			primary: true,
 			onclick: async () => {
 				const cfToken = tokenInput.value.trim();
 				if (!cfToken && !view.secrets.CloudflareToken) return statusBox.replaceChildren(h("p", { class: "sheet-note bad" }, "请先粘贴 CF 令牌。"));
 				sheet.busy = true;
 				runBtn.disabled = true;
-				statusBox.replaceChildren(wait("部署中，约 3-10 秒……"));
+				statusBox.replaceChildren(wait("部署测试中，约 3-10 秒……"));
 				const result = await api("stream-deploy", { cfToken, accountId: accountInput.value.trim(), values: draft });
 				if (ui.sheet !== sheet) return;
 				sheet.busy = false;
@@ -1342,11 +1371,13 @@ export function client(boot) {
 				delete draft.StreamURL;
 				delete draft.StreamToken;
 				delete draft.EnableStream;
-				ui.streamResult = { ok: true, ms: result.ms, region: result.region, storage: result.storage, warning: result.warning || "已部署：" + result.url };
+				ui.streamResult = result.tested
+					? { ok: true, ms: result.ms, region: result.region, storage: result.storage, body: [result.warning, "测试通过，已自动开启：" + result.url].filter(Boolean).join("\n") }
+					: { ok: false, ms: result.ms, error: "已保存 " + result.url + (result.enabled ? "" : "，未自动开启") + "：\n" + (result.probeError || "测试失败") + (result.enabled ? "" : "\n可稍后重测或手动开开关。") };
 				closeSheet();
 				renderAll();
 				syncBar();
-				toast("流式服务已部署并启用");
+				toast(result.tested ? "已部署并通过测试，已自动开启" : result.enabled ? "已更新，但测试未通过" : "已部署，测试未通过（未开启）", result.tested ? "" : "bad");
 			},
 		});
 		const clearRow = savedCf
@@ -1371,14 +1402,14 @@ export function client(boot) {
 				"div",
 				{ class: "list boxed" },
 				row(
-					grow(h("p", { class: "l1" }, "打开 Cloudflare 令牌页"), h("p", { class: "l2" }, "Policies 选 Edit Cloudflare Workers；Account 选 All accounts；勿设 IP 过滤，TTL 留空防过期")),
+					grow(h("p", { class: "l1" }, "打开 Cloudflare 令牌页"), h("p", { class: "l2" }, "Policies 选 Edit Cloudflare Workers；Account 选 All accounts；勿设 IP 过滤，TTL 留空")),
 					h("a", { class: "link", href: "https://dash.cloudflare.com/profile/api-tokens", target: "_blank", rel: "noopener noreferrer" }, "去打开"),
 				),
 			),
 			h("p", { class: "group-title" }, "2. 粘贴令牌一键部署"),
 			h("div", { class: "list boxed" }, row(h("span", { class: "label", onclick: () => tokenInput.focus() }, "CF 令牌"), tokenInput), clearRow, row(h("span", { class: "label", onclick: () => accountInput.focus() }, "Account ID"), accountInput), actionRow(runBtn)),
 			statusBox,
-			foot("CF 令牌仅存手机本地（遮罩显示），后续可留空一键更新，也可随时清除。"),
+			foot("CF 令牌存本地遮罩显示，可留空更新或清除。"),
 		);
 	}
 

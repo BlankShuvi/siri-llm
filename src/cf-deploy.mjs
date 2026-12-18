@@ -12,6 +12,7 @@ const MIN_WORKER_BYTES = 1024;
 const MAX_WORKER_BYTES = 512 * 1024;
 const MIN_STEP_SECONDS = 3;
 const TEMPLATE_HINT = "Edit Cloudflare Workers";
+const RECREATE_HINT = `，请重建（选 ${TEMPLATE_HINT}）。`;
 
 /** 读取手机本地保存的 Cloudflare 部署令牌（仅面板部署使用，不进入对话脚本与日志） */
 export const readCfToken = () =>
@@ -53,24 +54,24 @@ function cfAuthError(res) {
 	const detail = cfErrorMessage(res.status, res.text);
 	if (/from location|client ip|ip\s*(?:address|filter|restrict|not allowed|blocked)/i.test(raw)) {
 		const ip = /location:\s*([0-9a-f.:]+)/i.exec(raw)?.[1] ?? "";
-		return { specific: true, error: `CF 令牌被 IP 过滤拦截${ip ? `（出口 ${ip}）` : ""}，请关闭 Client IP Filtering 或放行当前代理/IPv6 地址。` };
+		return { specific: true, error: `CF 令牌被 IP 过滤拦截${ip ? `（出口 ${ip}）` : ""}，请关 IP 过滤或放行当前 IP。` };
 	}
-	if (/not[_ ]?before|not yet valid/i.test(raw)) return { specific: true, error: `CF 令牌未到生效时间（${detail}），请修改 TTL 或重新创建。` };
-	if (/expir|revoked|disabled|inactive/i.test(raw)) return { specific: true, error: `CF 令牌已过期或已停用（${detail}），请重新创建（选 ${TEMPLATE_HINT}）。` };
-	if (res.status === 403) return { specific: false, error: `CF 令牌权限不足或被 IP 过滤拦截（${detail}），请选 ${TEMPLATE_HINT} 模板（All accounts）并检查 IP 过滤。` };
-	return { specific: false, error: `CF 令牌无效或已过期（${detail}），请检查 TTL 过期时间与 IP 过滤，并确认选 ${TEMPLATE_HINT} 模板。` };
+	if (/not[_ ]?before|not yet valid/i.test(raw)) return { specific: true, error: `CF 令牌未到生效时间（${detail}），请改 TTL。` };
+	if (/expir|revoked|disabled|inactive/i.test(raw)) return { specific: true, error: `CF 令牌已过期或停用（${detail}）${RECREATE_HINT}` };
+	if (res.status === 403) return { specific: false, error: `CF 令牌权限不足或被 IP 过滤（${detail}），请选 ${TEMPLATE_HINT}（All accounts）并查 IP 过滤。` };
+	return { specific: false, error: `CF 令牌无效或已过期（${detail}），请查 TTL/IP 过滤并选 ${TEMPLATE_HINT}。` };
 }
 
 /** 检查 /user/tokens/verify 返回的令牌状态与生效/过期时间 */
 function verifyTokenProblem(result) {
 	if (!result || typeof result !== "object") return "";
-	if (result.status === "expired") return `CF 令牌已过期，请取消 TTL 过期时间或重新创建（选 ${TEMPLATE_HINT}）。`;
-	if (result.status === "disabled") return `CF 令牌已停用，请重新创建（选 ${TEMPLATE_HINT}）。`;
+	if (result.status === "expired") return `CF 令牌已过期${RECREATE_HINT}`;
+	if (result.status === "disabled") return `CF 令牌已停用${RECREATE_HINT}`;
 	const now = Date.now();
 	const expires = result.expires_on ? Date.parse(result.expires_on) : Number.NaN;
-	if (Number.isFinite(expires) && expires <= now) return `CF 令牌已过期（${result.expires_on}），请重新创建（选 ${TEMPLATE_HINT}）。`;
+	if (Number.isFinite(expires) && expires <= now) return `CF 令牌已过期（${result.expires_on}）${RECREATE_HINT}`;
 	const notBefore = result.not_before ? Date.parse(result.not_before) : Number.NaN;
-	if (Number.isFinite(notBefore) && notBefore > now) return `CF 令牌未到生效时间（${result.not_before}），请修改 TTL 或重新创建。`;
+	if (Number.isFinite(notBefore) && notBefore > now) return `CF 令牌未到生效时间（${result.not_before}），请改 TTL。`;
 	return "";
 }
 
