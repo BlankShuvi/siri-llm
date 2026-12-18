@@ -130,12 +130,14 @@ test("端到端流式对话 + 加密多轮追问 + 思考过滤 + 联网引用�
 	assert.equal(forward1.url, `${worker.url}/v1/stream`);
 	assert.equal(forward1.headers.Host, new URL(worker.url).host);
 	assert.equal(forward1.headers.Authorization, "Bearer stream-secret-token-1234");
+	assert.equal(forward1.headers["Accept-Encoding"], "identity");
 	assert.ok(!forward1.body.includes("qwen-jwt"), "不泄露千问认证头");
 	assert.ok(!logs.join("\n").includes("stream-secret-token-1234"), "日志不泄露流式令牌");
 	assert.ok(!logs.join("\n").includes("sk-llm-key"), "日志不泄露模型密钥");
 
 	const res1 = await proxyForward(forward1);
 	assert.equal(res1.status, 200);
+	assert.match(res1.headers.get("cache-control") ?? "", /no-transform/);
 	assert.ok(res1.chunks.length >= 2, `响应按多个块流式到达（收到 ${res1.chunks.length} 块）`);
 	const frames1 = parseFrames(res1.text);
 	assert.equal(joinDeltas(frames1).json.content, "流式第一段，流式第二段。");
