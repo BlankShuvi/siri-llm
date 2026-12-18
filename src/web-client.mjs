@@ -1244,13 +1244,14 @@ export function client(boot) {
 		fill();
 	}
 
-	/** 一键部署到 Cloudflare：用户在手机上粘贴一次 Cloudflare API 令牌，自动部署 Worker、生成随机访问令牌并回填保存 */
+	/** 一键部署到 Cloudflare：首次填 CF 令牌后保存在本地（遮罩显示），后续可一键更新或随时清除 */
 	function openCloudflareDeploy() {
 		const sheet = { target: "cf-deploy", busy: false };
 		ui.sheet = sheet;
 		const body = openSheet("一键部署到 Cloudflare");
+		const savedCf = view.secrets.CloudflareToken;
 		const plain = { type: "text", autocomplete: "off", autocapitalize: "off", autocorrect: "off", spellcheck: "false", enterkeyhint: "done" };
-		const tokenInput = h("input", { ...plain, class: "secret", placeholder: "粘贴 Cloudflare API 令牌" });
+		const tokenInput = h("input", { ...plain, class: "secret", placeholder: savedCf ? "已填写" + (savedCf.hint ? " " + savedCf.hint : "") : "粘贴 Cloudflare API 令牌" });
 		const accountInput = h("input", { ...plain, placeholder: "留空自动获取" });
 		const statusBox = h("div", {});
 		const runBtn = button({
@@ -1258,7 +1259,7 @@ export function client(boot) {
 			primary: true,
 			onclick: async () => {
 				const cfToken = tokenInput.value.trim();
-				if (!cfToken) return statusBox.replaceChildren(h("p", { class: "sheet-note bad" }, "请先粘贴 CF 令牌。"));
+				if (!cfToken && !view.secrets.CloudflareToken) return statusBox.replaceChildren(h("p", { class: "sheet-note bad" }, "请先粘贴 CF 令牌。"));
 				sheet.busy = true;
 				runBtn.disabled = true;
 				statusBox.replaceChildren(wait("部署中，约 3-10 秒……"));
@@ -1283,6 +1284,22 @@ export function client(boot) {
 				toast("流式服务已部署并启用");
 			},
 		});
+		const clearRow = savedCf
+			? actionRow(
+					button({
+						text: "清除 CF 令牌",
+						small: true,
+						danger: true,
+						onclick: async () => {
+							const res = await api("stream-deploy", { clearToken: true });
+							if (!res.ok) return toast(res.error);
+							view = res.view;
+							openCloudflareDeploy();
+							toast("已清除 CF 令牌");
+						},
+					}),
+				)
+			: null;
 		body.append(
 			h("p", { class: "group-title" }, "1. 创建 CF 令牌（选 Edit Cloudflare Workers）"),
 			h(
@@ -1294,9 +1311,9 @@ export function client(boot) {
 				),
 			),
 			h("p", { class: "group-title" }, "2. 粘贴令牌一键部署"),
-			h("div", { class: "list boxed" }, row(h("span", { class: "label", onclick: () => tokenInput.focus() }, "CF 令牌"), tokenInput), row(h("span", { class: "label", onclick: () => accountInput.focus() }, "Account ID"), accountInput), actionRow(runBtn)),
+			h("div", { class: "list boxed" }, row(h("span", { class: "label", onclick: () => tokenInput.focus() }, "CF 令牌"), tokenInput), clearRow, row(h("span", { class: "label", onclick: () => accountInput.focus() }, "Account ID"), accountInput), actionRow(runBtn)),
 			statusBox,
-			foot("令牌仅用于本次部署，不保存不记日志。将自动创建 Worker 与随机访问令牌并保存。"),
+			foot("CF 令牌仅存手机本地（遮罩显示），后续可留空一键更新，也可随时清除。"),
 		);
 	}
 

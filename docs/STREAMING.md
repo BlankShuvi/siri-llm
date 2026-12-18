@@ -26,7 +26,7 @@
 3. 点面板里的 **「去打开」** 前往 Cloudflare 令牌页 → 点 **Create Token** → 选 **Edit Cloudflare Workers** 模板 → 创建并复制令牌。
 4. 回到设置面板粘贴 Cloudflare 令牌，点 **「开始部署并启用」**。
 
-脚本会在 3~10 秒内自动完成：查询账号与 `workers.dev` 子域（全新账号自动开通）→ 拉取最新 Worker 代码 → 生成随机访问令牌并连同免费 SQLite Durable Object 上传部署 → 启用公网地址 → 自动填入并保存本地设置。Cloudflare 令牌**仅用于本次部署，用完即丢，不保存也不打日志**。
+脚本会在 3~10 秒内自动完成：查询账号与 `workers.dev` 子域（全新账号自动开通）→ 拉取最新 Worker 代码 → 生成随机访问令牌并连同免费 SQLite Durable Object 上传部署 → 启用公网地址 → 自动填入并保存本地设置。Cloudflare 令牌**仅保存在手机本地（和其他 API 密钥一样遮罩显示、不回传明文也不进日志）**，后续更新 Worker 时可留空一键覆盖部署，也可随时在弹层里点「清除 CF 令牌」。
 
 > **地区风控提示（重要）**：如果从国内直连或经香港节点访问 Cloudflare Workers，请求可能落到香港（`HKG`）机房，导致调用 OpenAI / Claude / Gemini 官方接口返回 `403`。
 > 解决方法：在 Surge / Loon / Stash / Shadowrocket 的分流规则里，让你的 `*.workers.dev` 域名固定走**美国 / 日本 / 新加坡**代理节点。一键部署完成后和点击「测试流式」时都会自动显示命中的机房并在落入受限地区时提醒。
