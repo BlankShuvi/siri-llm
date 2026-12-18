@@ -7,8 +7,13 @@ export const DEEPSEEK_WEB_TOOLS = [{ type: "deepseek_web_search" }, { type: "dee
 export const RESPONSES_WEB_TOOLS = [{ type: "web_search" }];
 /** Gemini 原生 :generateContent 的 Google 搜索工具 */
 export const GEMINI_WEB_TOOLS = [{ google_search: {} }];
+/** Gemini 原生 :generateContent 的指定网页阅读工具（按需在消息含 URL 时附加） */
+export const GEMINI_URL_TOOL = { url_context: {} };
 /** Anthropic Messages 的原生联网搜索工具（部分兼容中转也可为 Gemini 映射 Google Search） */
 export const ANTHROPIC_WEB_TOOLS = [{ type: "web_search_20250305", name: "web_search", max_uses: 5 }];
+/** Anthropic Messages 的原生指定网页阅读工具（按需在消息含 URL 时附加，并带对应 beta 头） */
+export const ANTHROPIC_WEB_FETCH_TOOL = { type: "web_fetch_20250910", name: "web_fetch", max_uses: 5 };
+export const ANTHROPIC_WEB_FETCH_BETA = "web-fetch-2025-09-10";
 
 /**
  * 解析当前配置对应的服务端联网搜索工具。

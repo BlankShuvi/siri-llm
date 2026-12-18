@@ -3,9 +3,9 @@ import { test } from "node:test";
 import { surge } from "./surge-global.mjs";
 import { resolveConfig } from "../src/config.mjs";
 import { IMAGE_TOOL } from "../src/image.mjs";
-import { MAX_CITATIONS, UpstreamError, buildRequest, callModel, endpoint, extractAnnotations, failureText, fetchWithRetry, notJsonError, parseResponse, toolsRejected } from "../src/llm.mjs";
+import { MAX_CITATIONS, UpstreamError, buildRequest, callModel, endpoint, extractAnnotations, failureText, fetchWithRetry, fileRejected, notJsonError, parseResponse, toolsRejected } from "../src/llm.mjs";
 import { describeNow } from "../src/now.mjs";
-import { DEEPSEEK_WEB_TOOLS } from "../src/providers.mjs";
+import { ANTHROPIC_WEB_FETCH_BETA, ANTHROPIC_WEB_FETCH_TOOL, DEEPSEEK_WEB_TOOLS } from "../src/providers.mjs";
 import { reply, startUpstream, stubHttp } from "./helpers.mjs";
 
 const text = t => ({ role: "user", parts: [{ type: "text", text: t }] });
@@ -529,4 +529,60 @@ test("extractAnnotations / parseResponse：各家格式的网址引用统一成 
 
 	assert.deepEqual(parseResponse(200, JSON.stringify({ choices: [{ message: { content: "没有引用" } }] })), { text: "没有引用", toolCalls: [] });
 	assert.throws(() => parseResponse(200, `\n${JSON.stringify({ error: { message: "midstream failed" } })}`), /上游报错：midstream failed/);
+});
+
+test("buildRequest：四种协议编码 PDF 文件附件，Anthropic 带 web_fetch 时自动合并 anthropic-beta 头", () => {
+	const pdf = { type: "file", mime: "application/pdf", data: "JVBERg==", filename: "spec.pdf" };
+	const msg = [{ role: "user", parts: [pdf, { type: "text", text: "总结" }] }];
+
+	const gem = JSON.parse(buildRequest(resolveConfig({ Provider: "gemini", GeminiKey: "AIza-1" }), "s", msg).body);
+	assert.deepEqual(gem.contents[0].parts[0], { inlineData: { mimeType: "application/pdf", data: "JVBERg==" } });
+
+	const claudeReq = buildRequest(resolveConfig({ Provider: "claude", ClaudeKey: "sk-ant", WebSearch: "1" }), "s", msg, { serverTools: [ANTHROPIC_WEB_FETCH_TOOL] });
+	assert.equal(claudeReq.headers["anthropic-beta"], ANTHROPIC_WEB_FETCH_BETA);
+	assert.deepEqual(JSON.parse(claudeReq.body).messages[0].content[0], { type: "document", source: { type: "base64", media_type: "application/pdf", data: "JVBERg==" }, title: "spec.pdf" });
+	// 自定义已设大小写不同的 Anthropic-Beta 时逗号合并而不留重复键
+	const customClaude = buildRequest({ ...resolveConfig({ Provider: "claude", ClaudeKey: "sk-ant" }), headers: { "Anthropic-Beta": "prompt-caching-2024-07-31" } }, "s", msg, { serverTools: [ANTHROPIC_WEB_FETCH_TOOL] });
+	assert.equal(customClaude.headers["anthropic-beta"], `prompt-caching-2024-07-31,${ANTHROPIC_WEB_FETCH_BETA}`);
+	assert.equal("Anthropic-Beta" in customClaude.headers, false);
+	// Claude 非 PDF 二进制退回说明文本
+	const docxMsg = [{ role: "user", parts: [{ type: "file", mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", data: "UEs=", filename: "a.docx" }] }];
+	assert.match(JSON.parse(buildRequest(resolveConfig({ Provider: "claude", ClaudeKey: "sk-ant" }), "s", docxMsg).body).messages[0].content[0].text, /仅原生支持 PDF 与纯文本/);
+
+	const resp = JSON.parse(buildRequest(resolveConfig({ Provider: "openai", OpenAIKey: "sk-o" }), "s", msg).body);
+	assert.deepEqual(resp.input[0].content[0], { type: "input_file", filename: "spec.pdf", file_data: "data:application/pdf;base64,JVBERg==" });
+
+	const chat = JSON.parse(buildRequest(relay({ RelayURL: "https://api.example.com/v1" }), "s", msg).body);
+	assert.deepEqual(chat.messages[1].content[0], { type: "file", file: { filename: "spec.pdf", file_data: "data:application/pdf;base64,JVBERg==" } });
+});
+
+test("extractAnnotations / toolsRejected / fileRejected：识别 Gemini urlContextMetadata、Claude web_fetch_tool_result 与文件/读网页拒收错误", () => {
+	assert.deepEqual(
+		extractAnnotations({
+			candidates: [
+				{
+					urlContextMetadata: {
+						urlMetadata: [
+							{ retrievedUrl: "https://ok.example/doc", urlRetrievalStatus: "URL_RETRIEVAL_STATUS_SUCCESS" },
+							{ retrievedUrl: "https://fail.example/doc", urlRetrievalStatus: "URL_RETRIEVAL_STATUS_UNSAFE" },
+						],
+					},
+				},
+			],
+		}),
+		[{ type: "url_citation", url_citation: { index: 0, title: "https://ok.example/doc", url: "https://ok.example/doc" } }],
+	);
+	assert.deepEqual(
+		extractAnnotations({
+			content: [
+				{ type: "web_fetch_tool_result", content: { type: "web_fetch_result", url: "https://fetched.example/p", content: { title: "抓取页" } } },
+				{ type: "web_fetch_tool_result", content: { type: "web_fetch_tool_error", error_code: "too_many_requests" } },
+			],
+		}),
+		[{ type: "url_citation", url_citation: { index: 0, title: "抓取页", url: "https://fetched.example/p" } }],
+	);
+	assert.equal(toolsRejected(new UpstreamError("url_context is not supported", 400)), true);
+	assert.equal(toolsRejected(new UpstreamError("web_fetch_20250910 invalid", 400)), true);
+	assert.equal(fileRejected(new UpstreamError("Unsupported input_file PDF", 400)), true);
+	assert.equal(fileRejected(new UpstreamError("rate limit exceeded", 429)), false);
 });

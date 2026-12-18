@@ -48,7 +48,8 @@ src/models.mjs        Fetch model lists from providers (and extract API thinking
 src/thinking.mjs      Official per-model thinking intensity catalog for chat and image models, API capability extraction, and per-protocol request mapping (unrecognized models fall back to a free-text input in the panel)
 src/test-model.mjs    Test models (shared by Surge panel and settings panel)
 src/now.mjs           "Current time" description
-src/compose.mjs       Compose (Writing Tools "Compose"): built-in prompt, output format, split answer into body and three suggestions
+src/compose.mjs       Writing Tools (Compose, Proofread, Rewrite, Summarize): subtask prompts, output format, body/refinements splitting, RequestUserInfoTool formatting
+src/media.mjs         Bounded remote image/file attachment downloads, plain-text UTF-8 decoding, and on-demand client web page fetching
 src/vision.mjs        Visual Intelligence (camera): built-in prompt, no-vision message, title
 src/features.mjs      Takeover features: identify request source by User-Agent, switches, descriptions
 src/headers.mjs       Read request headers (case-insensitive names)

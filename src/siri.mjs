@@ -1,9 +1,9 @@
-import { randomHex } from "./bytes.mjs";
+import { mimeByName, randomHex } from "./bytes.mjs";
 
 /**
  * Siri（千问协议）的请求解析与响应事件生成。格式依据 2026-11-05 的真实抓包样本（对话、看图、画图）。
  *
- * 内部消息格式：{ role: "user"|"assistant", parts: ({type:"text",text} | {type:"image",mime,data})[] }
+ * 内部消息格式：{ role: "user"|"assistant", parts: ({type:"text",text} | {type:"image",mime,data} | {type:"image_url",url} | {type:"file",mime,data,filename} | {type:"file_url",url,mime,filename})[] }
  */
 
 /** 响应里的 model 字段：沿用真实服务端的值（已知客户端能正常处理），真正用的模型记录在面板里 */
@@ -17,20 +17,74 @@ export const SIRI_VISION_MODEL_ID = "qwenapp-apple-vqa-siri";
 export const IMAGE_NOTICE = "[图片：当前模型不支持识图，看不到图片内容]";
 /** 追问时带上的前文里，之前发过的图片不再保留，换成这句说明 */
 export const IMAGE_GONE = "[图片：之前发送过一张图片，现在没有保留]";
+/** 追问时带上的前文里，之前发过的文件不再保留，换成这句说明 */
+export const FILE_GONE = "[文件：之前发送过一个文件，现在没有保留]";
+
+/** 真实抓包里 WritingTools 只传 { name: "RequestUserInfoTool", strict: true }，不带参数定义；由脚本补全默认 schema */
+const REQUEST_USER_INFO_DEFAULTS = {
+	description: "当用户要求起草内容但缺少关键必填信息、确实无法合理补全时调用，向用户提出简短补充问题，并给出最多 3 个可直接点选的快捷选项。常规可按常理补全的场景不要调用，直接写出完整成品。",
+	parameters: {
+		type: "object",
+		properties: {
+			question: { type: "string", description: "用用户的语言提出一句简短明确的补充问题" },
+			missing_fields: { type: "array", items: { type: "string" }, description: "缺少的关键信息项（可选）" },
+			options: { type: "array", items: { type: "string" }, description: "最多 3 个可供用户直接点选的简短补充选项，每项不超过 15 字" },
+		},
+		required: ["question"],
+	},
+};
+
+/** 从请求体里的 client_tools / tools 提取客户端声明的函数工具（如 RequestUserInfoTool） */
+function extractClientTools(body) {
+	const raw = Array.isArray(body?.client_tools) ? body.client_tools : Array.isArray(body?.tools) ? body.tools : [];
+	const out = [];
+	for (const entry of raw) {
+		const fn = entry?.type === "function" && entry.function ? entry.function : entry;
+		if (typeof fn?.name !== "string" || !fn.name.trim()) continue;
+		const name = fn.name.trim();
+		const fallback = name === "RequestUserInfoTool" ? REQUEST_USER_INFO_DEFAULTS : null;
+		const hasParams = fn.parameters && typeof fn.parameters === "object" && Object.keys(fn.parameters).length > 0;
+		out.push({
+			name,
+			description: typeof fn.description === "string" && fn.description.trim() ? fn.description : (fallback?.description ?? ""),
+			parameters: hasParams ? fn.parameters : (fallback?.parameters ?? { type: "object", properties: {} }),
+		});
+	}
+	return out;
+}
+
+/** 写作工具子任务规则表（顺序优先具体子任务，兜底撰写） */
+const WRITING_TASK_RULES = [
+	["proofread", /proofread/i],
+	["rewrite", /rewrite|tone|friendly|professional|concise/i],
+	["summarize", /summar|key.?point|list|table/i],
+	["compose", /^compose/i],
+];
 
 /**
- * 判断请求是哪一种。Siri 的对话和 iOS 写作工具里的「撰写」发到同一个地址，区别在于要求的返回格式：
- * Siri 要的正文放在 content 里；写作工具要的正文放在 body 里，还要三条修改建议（refinements）。
- * 请求里的 response_configuration_group_id 也能看出来：Siri 是 siri.multimodal.noRTI，撰写是 compose_none。
- * 两个信号只要有一个指向「撰写」就算撰写。
+ * 判断请求是哪一种。Siri 的对话和 iOS 写作工具（撰写、校对、改写、总结）发到同一个地址，区别在于要求的返回格式与 group id：
+ * Siri 要的正文放在 content 里；写作工具「撰写」要的正文放在 body 里，还要三条修改建议（refinements）；
+ * 其他写作子任务（proofread / rewrite / summarize）按 group id 和 json_schema 适配对应提示词与输出结构。
  * @param {object} body 请求体 JSON
- * @returns {{mode:"chat"|"compose",contentKey:string}} mode 是请求种类；contentKey 是返回的 JSON 里放正文的键
+ * @returns {{mode:"chat"|"compose",contentKey:string,writingTask:"chat"|"compose"|"proofread"|"rewrite"|"summarize",groupId:string,hasRefinements:boolean,clientTools:{name:string,description:string,parameters:object}[]}} 请求类型与协议信息
  */
 export function detectRequest(body) {
 	const key = body?.response_format?.json_schema?.content_property;
-	const group = String(body?.configuration?.response_configuration_group_id ?? "");
-	const compose = /^compose/i.test(group) || (typeof key === "string" && key !== "" && key !== "content");
-	return { mode: compose ? "compose" : "chat", contentKey: typeof key === "string" && key ? key : compose ? "body" : "content" };
+	const schema = body?.response_format?.json_schema?.schema;
+	const groupId = String(body?.configuration?.response_configuration_group_id ?? "");
+	const matchedTask = WRITING_TASK_RULES.find(([, pattern]) => pattern.test(groupId))?.[0];
+	const compose = Boolean(matchedTask) || (typeof key === "string" && key !== "" && key !== "content");
+	const writingTask = compose ? (matchedTask ?? "compose") : "chat";
+	const props = schema?.properties && typeof schema.properties === "object" ? schema.properties : null;
+	const hasRefinements = compose ? (props ? "refinements" in props : writingTask === "compose") : false;
+	return {
+		mode: compose ? "compose" : "chat",
+		contentKey: typeof key === "string" && key ? key : compose ? "body" : "content",
+		writingTask,
+		groupId,
+		hasRefinements,
+		clientTools: extractClientTools(body),
+	};
 }
 
 /**
@@ -56,15 +110,14 @@ function unwrapReply(text) {
  * 对你自己的模型来说它们只是噪音，还会让模型以为是要它去向千问提问，所以发给模型之前先去掉开头的这一部分。
  * 中文放在字符串里再拼成正则：打包时字符串里的中文会被转义成纯 ASCII，写在正则字面量里则不会。
  */
-const NAMES = ["通义千问", "千问", "Qwen"].join("|");
-const WAKE = new RegExp(`^\\s*(?:${["嘿", "hey", "hi"].join("|")})\\s*siri[,，、\\s]*`, "i");
+const WAKE = /* @__PURE__ */ new RegExp("^\\s*(?:嘿|hey|hi)\\s*siri[,，、\\s]*", "i");
 /** 「帮我问千问」「让千问」「请千问」「用千问」：[帮我] + 动词 + 千问，后面可以跟「一下」「吧」和标点 */
-const ROUTE_VERB = new RegExp(
-	`^(?:${["帮我", "帮忙", "麻烦", "请", "替我", "给我", "你"].join("|")})?(?:去|来)?(?:${["问问", "问一下", "问下", "问", "请教", "询问", "告诉", "让", "叫", "请", "用", "找", "跟", "对"].join("|")})\\s*(?:${NAMES})(?:大模型)?(?:一下|下|吧|呀|啊)?[,，、:：\\s]*(?:帮我|给我|替我|来|去)?\\s*`,
+const ROUTE_VERB = /* @__PURE__ */ new RegExp(
+	"^(?:帮我|帮忙|麻烦|请|替我|给我|你)?(?:去|来)?(?:问问|问一下|问下|问|请教|询问|告诉|让|叫|请|用|找|跟|对)\\s*(?:通义千问|千问|Qwen)(?:大模型)?(?:一下|下|吧|呀|啊)?[,，、:：\\s]*(?:帮我|给我|替我|来|去)?\\s*",
 	"i",
 );
 /** 「千问，……」「千问帮我……」：把千问当称呼放在开头 */
-const ROUTE_NAME = new RegExp(`^(?:${NAMES})(?:大模型)?(?:[,，、:：]\\s*|(?:帮我|帮忙|给我|替我)\\s*[,，、:：]?\\s*)`, "i");
+const ROUTE_NAME = /* @__PURE__ */ new RegExp("^(?:通义千问|千问|Qwen)(?:大模型)?(?:[,，、:：]\\s*|(?:帮我|帮忙|给我|替我)\\s*[,，、:：]?\\s*)", "i");
 
 /**
  * 去掉一句话开头的「嘿 Siri」和「问千问」「让千问」这类唤起说法，只留下真正要问的内容。
@@ -79,17 +132,47 @@ export function cleanSpeech(text) {
 }
 
 /**
- * 解析 data URL 形式的图片。
- * @param {string} url `data:image/jpeg;base64,...`
- * @returns {{type:"image",mime:string,data:string}|null} 不是 base64 data URL 时返回 null
+ * 解析 data URL 形式的图片或文件。
+ * @param {string} url `data:<mime>;base64,...`
+ * @param {string} [filename] 可选文件名
+ * @returns {{type:"image"|"file",mime:string,data:string,filename?:string}|null} 不是 base64 data URL 时返回 null
  */
-function parseDataUrl(url) {
-	const match = /^data:([^;,]+);base64,([\s\S]*)$/.exec(url);
-	return match ? { type: "image", mime: match[1], data: match[2] } : null;
+function parseDataUrl(url, filename = "") {
+	const match = /^data:([^;,]+)(?:;[^;,]*)*;base64,([\s\S]*)$/.exec(url);
+	if (!match) return null;
+	const mime = match[1].trim().toLowerCase();
+	if (mime.startsWith("image/")) return { type: "image", mime, data: match[2] };
+	return { type: "file", mime, data: match[2], filename };
+}
+
+const firstText = (...values) => values.find(v => typeof v === "string" && v.trim())?.trim() ?? "";
+const FILE_TYPES = /* @__PURE__ */ new Set(["file", "input_file", "document", "file_url", "file_data"]);
+const HTTP_URL = /^https?:\/\/\S+$/i;
+
+/** 解析文件/文档类型的 content part 或顶层 input item（兼容 file / input_file / document / file_url / file_data） */
+function parseFilePart(part) {
+	const box = part.file && typeof part.file === "object" ? part.file : part.document && typeof part.document === "object" ? part.document : part.source && typeof part.source === "object" ? part.source : part.file_data && typeof part.file_data === "object" ? part.file_data : part;
+	const src = box.source && typeof box.source === "object" ? box.source : box;
+	const filename = firstText(box.filename, box.file_name, box.name, box.title, part.filename, part.file_name, part.name, part.title);
+	const rawData = firstText(src.file_data, src.data, box.file_data, box.data, typeof part.file_data === "string" ? part.file_data : "", typeof part.data === "string" ? part.data : "");
+	const rawUrl = firstText(src.file_url, src.url, box.file_url, box.url, part.file_url, part.url);
+	const rawMime = firstText(src.media_type, src.mime_type, src.mime, box.media_type, box.mime_type, box.mime, part.media_type, part.mime_type).toLowerCase();
+	const fileId = firstText(src.file_id, box.file_id, part.file_id);
+
+	if (src.type === "text" && rawData) return { type: "text", text: `[文件：${filename || "附件"}]\n${rawData}` };
+	const inline = (rawData && parseDataUrl(rawData, filename)) || (rawUrl && parseDataUrl(rawUrl, filename));
+	if (inline) return inline;
+	if (rawData) {
+		const mime = rawMime || mimeByName(filename) || "application/octet-stream";
+		return mime.startsWith("image/") ? { type: "image", mime, data: rawData } : { type: "file", mime, data: rawData, filename };
+	}
+	if (HTTP_URL.test(rawUrl)) return { type: "file_url", url: rawUrl, mime: rawMime || mimeByName(filename), filename };
+	if (fileId) return { type: "text", text: `[文件：${filename || fileId}（仅包含服务端文件编号，当前脚本无法读取文件内容）]` };
+	return null;
 }
 
 /**
- * 把请求体里的 input 转成内部消息。
+ * 把请求体里的 input 转成内部消息（支持文字、内联与远程图片、PDF/纯文本/远程文件附件及工具回传结果）。
  * 用户说的话会先去掉「嘿 Siri」和「问千问」这类唤起说法（见 cleanSpeech）；之前的回答如果是我们返回过的 JSON，还原成正文（见 unwrapReply）。
  * @param {object} body 请求体 JSON
  * @param {{clean?:boolean}} [options] clean 为 false 时不清理用户的话（写作工具里是打字输入的要求，不是语音）
@@ -97,14 +180,33 @@ function parseDataUrl(url) {
  */
 export function parseSiriRequest(body, { clean = true } = {}) {
 	const messages = [];
+	const pushUserPart = part => {
+		if (!part) return;
+		if (messages.at(-1)?.role === "user") messages.at(-1).parts.push(part);
+		else messages.push({ role: "user", parts: [part] });
+	};
 	for (const item of Array.isArray(body?.input) ? body.input : []) {
+		if (item?.type === "function_call_output" || item?.type === "tool_result") {
+			const out = typeof item.output === "string" ? item.output : typeof item.content === "string" ? item.content : "";
+			if (out.trim()) pushUserPart({ type: "text", text: out.trim() });
+			continue;
+		}
+		if (FILE_TYPES.has(item?.type)) {
+			pushUserPart(parseFilePart(item));
+			continue;
+		}
 		if (item?.type !== "message" || !item.message) continue;
 		const { role, content } = item.message;
 		const parts = [];
 		for (const part of typeof content === "string" ? [{ text: content }] : Array.isArray(content) ? content : []) {
-			if (part?.type === "image_url") {
-				const image = typeof part.image_url?.url === "string" ? parseDataUrl(part.image_url.url) : null;
-				if (image) parts.push(image);
+			if (part?.type === "image_url" || part?.type === "input_image") {
+				const url = typeof part.image_url === "string" ? part.image_url : (part.image_url?.url ?? part.url ?? "");
+				const parsed = typeof url === "string" ? parseDataUrl(url.trim()) : null;
+				if (parsed) parts.push(parsed);
+				else if (typeof url === "string" && HTTP_URL.test(url.trim())) parts.push({ type: "image_url", url: url.trim() });
+			} else if (FILE_TYPES.has(part?.type)) {
+				const parsed = parseFilePart(part);
+				if (parsed) parts.push(parsed);
 			} else if (typeof part?.text === "string" && part.text.trim()) {
 				const value = role === "assistant" ? unwrapReply(part.text) : clean ? cleanSpeech(part.text) : part.text;
 				if (value.trim()) parts.push({ type: "text", text: value });
@@ -122,7 +224,7 @@ export function parseSiriRequest(body, { clean = true } = {}) {
  * @returns {{role:string,parts:object[]}[]} 新数组，不修改入参
  */
 export function stripImages(messages, notice = IMAGE_NOTICE) {
-	return messages.map(m => ({ ...m, parts: m.parts.map(p => (p.type === "image" ? { type: "text", text: notice } : p)) }));
+	return messages.map(m => ({ ...m, parts: m.parts.map(p => (p.type === "image" || p.type === "image_url" ? { type: "text", text: notice } : p)) }));
 }
 
 /**
@@ -328,14 +430,15 @@ export function buildSiriBody({ text: answer, continueUrl, summary, model, sessi
 }
 
 /**
- * 生成写作工具（撰写）的响应体：事件和文字回答完全一样，只是 JSON 是 {"body":"正文","refinements":["建议","建议","建议"]}。
- * @param {{text:string,refinements:string[],continueUrl:string,contentKey?:string,session?:{id:string,resumed:boolean},chunkSize?:number}} options
- *   text 是正文；refinements 是修改建议（恰好三条）；contentKey 是请求要求的放正文的键（默认 body）
+ * 生成写作工具（撰写、校对、改写、总结）的响应体：事件和文字回答完全一样。
+ * 撰写模式输出 {"body":"正文","refinements":["建议","建议","建议"]}；其他不需要 refinements 的写作子模式仅输出 {[contentKey]:"正文"}。
+ * @param {{text:string,refinements?:string[],continueUrl:string,contentKey?:string,hasRefinements?:boolean,session?:{id:string,resumed:boolean},annotations?:object[],chunkSize?:number}} options
+ *   text 是正文；refinements 是修改建议（hasRefinements 为 true 时附带）；contentKey 是请求要求的放正文的键（默认 body）；annotations 是联网引用卡片数组
  * @returns {string} 完整的 SSE 文本
  */
-export function buildComposeBody({ text: body, refinements, continueUrl, contentKey = "body", session, chunkSize = 40 }) {
-	const rest = `, "refinements":[${refinements.map(item => JSON.stringify(item)).join(", ")}]`;
-	const siri = createSiriResponse({ continueUrl, contentKey, rest, session });
+export function buildComposeBody({ text: body, refinements = [], continueUrl, contentKey = "body", hasRefinements = true, session, annotations, chunkSize = 40 }) {
+	const rest = hasRefinements ? `, "refinements":[${refinements.map(item => JSON.stringify(item)).join(", ")}]` : "";
+	const siri = createSiriResponse({ continueUrl, contentKey, rest, session, annotations });
 	return siri.start() + splitText(body, chunkSize).map(chunk => siri.delta(chunk)).join("") + siri.finish();
 }
 
@@ -354,10 +457,11 @@ export function createSiriImageResponse({ continueUrl, session, shell: sharedShe
 			frame(E.imageInProgress, { item_index: 0, choice_index: 0, item: call("in_progress", { images: [], prompt: "" }) }) +
 			frame(E.imagePrompt, { item_index: 0, choice_index: 0, prompt }) +
 			frame(E.imageGenerating, { item_index: 0, choice_index: 0, item: call("generating", { images: [], prompt }) }),
-		finish({ url, width, height, prompt, caption, summary }) {
+		finish({ url, width, height, prompt, caption, summary, contentKey, refinements, hasRefinements = true }) {
 			const finished = call("completed", { tool_name: "image_generator", images: [{ url }], prompt });
 			const image = { type: "image_generator_image", image_generator_image: { width, prompt, url, height } };
-			const json = JSON.stringify({ content: caption, suggestions: ["", "", ""], summary });
+			const payload = contentKey ? (hasRefinements ? { [contentKey]: caption, refinements: refinements ?? ["", "", ""] } : { [contentKey]: caption }) : { content: caption, suggestions: ["", "", ""], summary };
+			const json = JSON.stringify(payload);
 			const message = messageItem([image, text(json)]);
 			return (
 				frame(E.imageAdded, { item_index: 0, image: { url }, choice_index: 0, index: 0 }) +
@@ -380,11 +484,12 @@ export function createSiriImageResponse({ continueUrl, session, shell: sharedShe
 /**
  * 生成画图响应体：第一个 item 是 image_generator_call（排队 → 生成 → 完成的一串事件），
  * 第二个 item 是 assistant 消息，里面先是图片，再是一段文字说明。
- * @param {{url:string,width:number,height:number,prompt:string,caption:string,summary:string,continueUrl:string,session?:{id:string,resumed:boolean},now?:()=>number,uuid?:()=>string}} options
+ * 支持传入 contentKey / refinements / hasRefinements 以适配写作工具「撰写」内联配图。
+ * @param {{url:string,width:number,height:number,prompt:string,caption:string,summary?:string,continueUrl:string,contentKey?:string,refinements?:string[],hasRefinements?:boolean,session?:{id:string,resumed:boolean},now?:()=>number,uuid?:()=>string}} options
  *   url 是图片地址；prompt 是画图用的描述；caption 是显示在图片下面的文字
  * @returns {string} 完整的 SSE 文本
  */
-export function buildSiriImageBody({ url, width, height, prompt, caption, summary, continueUrl, session, now = () => Math.floor(Date.now() / 1000), uuid = randomUUID }) {
+export function buildSiriImageBody({ url, width, height, prompt, caption, summary, continueUrl, contentKey, refinements, hasRefinements = true, session, now = () => Math.floor(Date.now() / 1000), uuid = randomUUID }) {
 	const image = createSiriImageResponse({ continueUrl, session, now, uuid });
-	return image.start() + image.progress(prompt) + image.finish({ url, width, height, prompt, caption, summary });
+	return image.start() + image.progress(prompt) + image.finish({ url, width, height, prompt, caption, summary, contentKey, refinements, hasRefinements });
 }

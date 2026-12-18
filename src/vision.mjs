@@ -25,7 +25,7 @@ export const noVisionText = cfg => ["当前的模型不能识图", `服务商：
 /** 标题里不要的符号：Markdown 的加粗、标题、引用、代码、分割线 */
 const MARKDOWN = /[*#>`_~-]+/g;
 /** 一句话的结尾。中文标点放在数组里再拼成正则：打包时字符串里的中文会被转义成纯 ASCII，写在正则字面量里则不会 */
-const SENTENCE_END = new RegExp(`[${["。", "！", "？", "；", ".", "!", "?"].join("")}]`);
+const SENTENCE_END = /* @__PURE__ */ new RegExp("[。！？；.!?]");
 
 /**
  * 给视觉智能的回答起个标题（响应里的 summary）：取第一句话，去掉 Markdown 符号，最多 20 个字。

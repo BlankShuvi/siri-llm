@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { BLANK_REFINEMENTS, DEFAULT_COMPOSE_PROMPT, DEFAULT_REFINEMENTS, composeSystem, splitCompose } from "../src/compose.mjs";
+import { BLANK_REFINEMENTS, DEFAULT_COMPOSE_PROMPT, DEFAULT_REFINEMENTS, composeSystem, formatUserInfoCall, splitCompose, writingSystem } from "../src/compose.mjs";
 
 test("composeSystem：提示词在前，输出格式的要求一定附在后面（自定义的提示词也一样）", () => {
 	for (const persona of [DEFAULT_COMPOSE_PROMPT, "你是一个爱用比喻的写作助手。"]) {
@@ -94,4 +94,27 @@ test("splitCompose：每次返回的是新数组，改它不会影响默认建�
 	first.refinements[0] = "被改掉了";
 	assert.deepEqual(splitCompose("没有分隔行").refinements, ["改成更简短的版本", "换成更正式的语气", "换成更口语化的语气"]);
 	assert.deepEqual(DEFAULT_REFINEMENTS, ["改成更简短的版本", "换成更正式的语气", "换成更口语化的语气"]);
+});
+
+test("writingSystem：按校对 / 改写语气 / 总结形式生成精准提示词，无 refinements 时不附加 @@@ 要求", () => {
+	const cases = [
+		[{ task: "proofread", hasRefinements: false }, /校对助手/, false],
+		[{ task: "rewrite", groupId: "rewrite_professional", hasRefinements: false }, /专业、正式/, false],
+		[{ task: "summarize", groupId: "summarize_table", hasRefinements: false }, /清晰的表格/, false],
+		[{ task: "compose", hasRefinements: true, hasAskUser: true }, /RequestUserInfoTool/, true],
+	];
+	for (const [opts, pattern, hasDivider] of cases) {
+		const out = writingSystem(DEFAULT_COMPOSE_PROMPT, opts);
+		assert.match(out, pattern);
+		assert.equal(out.includes("另起一行只写 @@@"), hasDivider);
+	}
+	assert.equal(writingSystem("自定义撰写人设", { task: "compose", hasAskUser: true }), composeSystem("自定义撰写人设"), "自定义撰写提示词不被额外反问行污染");
+});
+
+test("formatUserInfoCall：整理 RequestUserInfoTool 问题、缺项列表与最多 3 个可点选选项", () => {
+	assert.deepEqual(formatUserInfoCall({ question: "请问你要请假几天？", missing_fields: ["开始日期", "请假原因"], options: ["1. 请假一天（事假）", "- 请假两天（病假）"] }), {
+		body: "请问你要请假几天？\n- 开始日期\n- 请假原因",
+		refinements: ["请假一天（事假）", "请假两天（病假）", ""],
+	});
+	assert.deepEqual(formatUserInfoCall({}, "请补充收件人"), { body: "请补充收件人", refinements: ["", "", ""] });
 });

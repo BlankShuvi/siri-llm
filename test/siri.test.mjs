@@ -179,24 +179,60 @@ test("parseSiriRequest：图片在前文字在后，data URL 拆成 mime 与 bas
 	assert.deepEqual(parseSiriRequest(body), [{ role: "user", parts: [{ type: "image", mime: "image/jpeg", data: "QUJD" }, { type: "text", text: "看看" }] }]);
 });
 
-test("parseSiriRequest：字符串 content、assistant 角色、空内容、远程图片链接", () => {
+test("parseSiriRequest：字符串 content、assistant 角色、空内容、远程图片链接与非法协议", () => {
 	const body = {
 		input: [
 			{ type: "message", message: { role: "user", content: "你好" } },
 			{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "嗨" }] } },
 			{ type: "message", message: { role: "user", content: [{ type: "text", text: "" }] } },
 			{ type: "message", message: { role: "user", content: [{ type: "image_url", image_url: { url: "https://x.test/a.png" } }] } },
+			{ type: "message", message: { role: "user", content: [{ type: "image_url", image_url: { url: "ftp://x.test/a.png" } }] } },
 		],
 	};
-	assert.deepEqual(
-		parseSiriRequest(body).map(m => [m.role, m.parts[0].text]),
-		[
-			["user", "你好"],
-			["assistant", "嗨"],
-		],
-	);
+	assert.deepEqual(parseSiriRequest(body), [
+		{ role: "user", parts: [{ type: "text", text: "你好" }] },
+		{ role: "assistant", parts: [{ type: "text", text: "嗨" }] },
+		{ role: "user", parts: [{ type: "image_url", url: "https://x.test/a.png" }] },
+	]);
 	assert.deepEqual(parseSiriRequest({}), []);
 	assert.deepEqual(parseSiriRequest(null), []);
+});
+
+test("parseSiriRequest：解析多种文件/PDF/远程附件格式、顶层文件项与客户端工具回传", () => {
+	const body = {
+		input: [
+			{
+				type: "message",
+				message: {
+					role: "user",
+					content: [
+						{ type: "file", file: { filename: "a.pdf", file_data: "data:application/pdf;base64,JVBERg==" } },
+						{ type: "input_file", filename: "b.txt", file_data: "data:text/plain;base64,aGk=" },
+						{ type: "document", title: "c.pdf", source: { type: "base64", media_type: "application/pdf", data: "JVBERg==" } },
+						{ type: "document", title: "d.md", source: { type: "text", data: "# 标题" } },
+						{ type: "file_url", url: "https://files.test/e.pdf", filename: "e.pdf" },
+						{ type: "file", file: { file_id: "file_123", filename: "f.pdf" } },
+						{ type: "image_url", image_url: { url: "data:application/pdf;base64,JVBERg==" } },
+					],
+				},
+			},
+			{ type: "input_file", filename: "top.csv", file_data: "data:text/csv;base64,YSxi" },
+			{ type: "function_call_output", output: "补充：请假两天，因家事" },
+		],
+	};
+	const [msg] = parseSiriRequest(body);
+	assert.equal(msg.role, "user");
+	assert.deepEqual(msg.parts, [
+		{ type: "file", mime: "application/pdf", data: "JVBERg==", filename: "a.pdf" },
+		{ type: "file", mime: "text/plain", data: "aGk=", filename: "b.txt" },
+		{ type: "file", mime: "application/pdf", data: "JVBERg==", filename: "c.pdf" },
+		{ type: "text", text: "[文件：d.md]\n# 标题" },
+		{ type: "file_url", url: "https://files.test/e.pdf", mime: "application/pdf", filename: "e.pdf" },
+		{ type: "text", text: "[文件：f.pdf（仅包含服务端文件编号，当前脚本无法读取文件内容）]" },
+		{ type: "file", mime: "application/pdf", data: "JVBERg==", filename: "" },
+		{ type: "file", mime: "text/csv", data: "YSxi", filename: "top.csv" },
+		{ type: "text", text: "补充：请假两天，因家事" },
+	]);
 });
 
 test("stripImages 把图片换成说明且不修改入参", () => {

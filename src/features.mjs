@@ -34,9 +34,9 @@ export const FEATURES = [
 		name: "写作工具",
 		agent: "WritingTools",
 		userAgent: /^WritingTools\b/i,
-		group: /^compose/i,
-		summary: "在备忘录、邮件、信息等里使用「写作工具」的「撰写」，让千问替你写文字。",
-		on: "打开：由你设置的模型来写，并给出三条修改建议。",
+		group: /^(?:compose|proofread|rewrite|summar|tone|key.?point)/i,
+		summary: "在备忘录、邮件、信息等里使用「写作工具」的撰写、校对、改写与总结功能。",
+		on: "打开：由你设置的模型处理（撰写支持配图、联网与三条修改建议）。",
 		off: "关闭：原样交给千问。",
 	},
 	{

@@ -3,6 +3,7 @@ import { fetch, wait } from "./deps.mjs";
 import { headerOf } from "./headers.mjs";
 import { log } from "./log.mjs";
 import { describeNow } from "./now.mjs";
+import { ANTHROPIC_WEB_FETCH_BETA } from "./providers.mjs";
 import { DEFAULT_AZURE_VERSION } from "./urls.mjs";
 
 export const ANTHROPIC_VERSION = "2023-06-01";
@@ -24,7 +25,15 @@ export class UpstreamError extends Error {
  * @param {unknown} error 捕获到的错误
  * @returns {boolean} 是否应该改用不带工具的请求重试
  */
-export const toolsRejected = error => error instanceof UpstreamError && [400, 404, 422].includes(error.status) && /tool|function|web.?search|google.?search|\u5de5\u5177/i.test(error.message);
+export const toolsRejected = error => error instanceof UpstreamError && [400, 404, 422].includes(error.status) && /tool|function|web.?search|google.?search|url.?context|web.?fetch|\u5de5\u5177/i.test(error.message);
+
+/**
+ * 判断这个错误是不是「模型不接受文件/PDF 附件」。用于在失败说明里提示用户换原生支持文档的模型。
+ * 正则里的中文用 Unicode 转义，保证打包产物全是 ASCII。
+ * @param {unknown} error 捕获到的错误
+ * @returns {boolean} 是否为文件附件被上游拒绝
+ */
+export const fileRejected = error => error instanceof UpstreamError && [400, 415, 422].includes(error.status) && /file|document|pdf|input_file|mime.?type|\u6587\u4ef6|\u6587\u6863/i.test(error.message);
 
 /**
  * \u5224\u65ad\u8fd9\u4e2a\u9519\u8bef\u662f\u4e0d\u662f\u300c\u6a21\u578b\u4e0d\u63a5\u53d7\u56fe\u7247\u300d\uff08\u6587\u5b57\u6a21\u578b\u6536\u5230\u56fe\u7247\u65f6\uff0c\u670d\u52a1\u5546\u901a\u5e38\u56de 400 / 415 / 422 \u5e76\u63d0\u5230 image\uff09\u3002
@@ -141,34 +150,50 @@ export const requestHeaders = (cfg, defaults = {}) => mergeHeaders({ ...defaults
 
 /** 发给对话模型前去掉本地生成图引用（仅用于本地改图，不能作为 assistant 图片发给上游） */
 const modelParts = parts => parts.filter(part => part.type !== "image_ref");
+const fileNameOf = part => part.filename || (part.mime === "application/pdf" ? "document.pdf" : "attachment");
 
 /**
- * 内部 parts → OpenAI content。没有图片时压成字符串，兼容最广的 OpenAI 兼容服务。
+ * 内部 parts → OpenAI content。没有图片或文件时压成字符串，兼容最广的 OpenAI 兼容服务。
  * @param {object[]} parts 内部消息片段
  * @returns {string|object[]} 字符串或 content 数组
  */
 function openAIContent(parts) {
 	const list = modelParts(parts);
 	if (list.every(p => p.type === "text")) return list.map(p => p.text).join("\n");
-	return list.map(p => (p.type === "text" ? { type: "text", text: p.text } : { type: "image_url", image_url: { url: `data:${p.mime};base64,${p.data}` } }));
+	return list.map(p => {
+		if (p.type === "text") return { type: "text", text: p.text };
+		if (p.type === "file") return { type: "file", file: { filename: fileNameOf(p), file_data: `data:${p.mime};base64,${p.data}` } };
+		return { type: "image_url", image_url: { url: `data:${p.mime};base64,${p.data}` } };
+	});
 }
 
 /**
- * 内部 part → Anthropic content block。
+ * 内部 part → Anthropic content block（支持文本、图片与 PDF 文档块）。
  * @param {object} part 内部消息片段
- * @returns {object} text 或 image block
+ * @returns {object} text、image 或 document block
  */
-const anthropicBlock = part => (part.type === "text" ? { type: "text", text: part.text } : { type: "image", source: { type: "base64", media_type: part.mime, data: part.data } });
+function anthropicBlock(part) {
+	if (part.type === "text") return { type: "text", text: part.text };
+	if (part.type === "file") {
+		if (part.mime === "application/pdf") return { type: "document", source: { type: "base64", media_type: "application/pdf", data: part.data }, ...(part.filename && { title: part.filename }) };
+		return { type: "text", text: `[文件：${fileNameOf(part)}（Claude 接口仅原生支持 PDF 与纯文本附件，不支持 ${part.mime}）]` };
+	}
+	return { type: "image", source: { type: "base64", media_type: part.mime, data: part.data } };
+}
 
 /**
- * 内部 part → OpenAI Responses 的 content。用户的文字是 input_text、图片是 input_image，助手说过的话是 output_text。
+ * 内部 part → OpenAI Responses 的 content。用户的文字是 input_text、图片是 input_image、文件是 input_file，助手说过的话是 output_text。
  * @param {string} role 这条消息是谁说的
  * @param {object} part 内部消息片段
- * @returns {object} input_text / output_text / input_image
+ * @returns {object} input_text / output_text / input_image / input_file
  */
-const responsesPart = (role, part) => (part.type === "text" ? { type: role === "assistant" ? "output_text" : "input_text", text: part.text } : { type: "input_image", image_url: `data:${part.mime};base64,${part.data}` });
+function responsesPart(role, part) {
+	if (part.type === "text") return { type: role === "assistant" ? "output_text" : "input_text", text: part.text };
+	if (part.type === "file") return { type: "input_file", filename: fileNameOf(part), file_data: `data:${part.mime};base64,${part.data}` };
+	return { type: "input_image", image_url: `data:${part.mime};base64,${part.data}` };
+}
 
-/** 内部 part → Gemini 原生 part（文字或 inlineData 图片） */
+/** 内部 part → Gemini 原生 part（文字或 inlineData 图片/PDF/文件） */
 const geminiPart = part => (part.type === "text" ? { text: part.text } : { inlineData: { mimeType: part.mime, data: part.data } });
 
 /** JSON Schema 转 Gemini 原生 functionDeclarations.parameters（type 转大写） */
@@ -178,13 +203,13 @@ function geminiSchema(schema) {
 	return Object.fromEntries(Object.entries(schema).map(([key, value]) => [key, key === "type" && typeof value === "string" ? value.toUpperCase() : geminiSchema(value)]));
 }
 
-/** 服务端联网工具与画图工具不能同请求共存时，由模型自主触发联网搜索的轻量路由工具 */
+/** 服务端联网工具与画图工具不能同请求共存时，由模型自主触发联网搜索或读网页的轻量路由工具 */
 export const SEARCH_TOOL = {
 	name: "search_web",
-	description: "上网搜索最新或实时信息。当用户询问新闻、天气、日期事件、价格、汇率、赛事、近期动态，或任何超出你知识范围、需要联网核实的实时事实时调用，不要靠猜测回答。",
+	description: "上网搜索最新或实时信息，或读取、总结用户提供的网页链接（URL）内容。当用户询问新闻、天气、日期事件、价格、汇率、赛事、近期动态，提供网页网址，或询问超出你知识范围、需要联网核实的实时事实时调用，不要靠猜测回答。",
 	parameters: {
 		type: "object",
-		properties: { query: { type: "string", description: "用于联网搜索的关键词" } },
+		properties: { query: { type: "string", description: "用于联网搜索的关键词或目标网址" } },
 		required: ["query"],
 	},
 };
@@ -223,7 +248,7 @@ function setTools(body, tools, serverTools, shape) {
  * @returns {{url:string,headers:Record<string,string>,body:string}} 请求
  */
 export function buildRequest(cfg, system, messages, { maxTokens = cfg.maxTokens, tools, serverTools, stream = false } = {}) {
-	const headers = requestHeaders(cfg, { "Content-Type": "application/json", ...(stream && { Accept: "text/event-stream" }) });
+	let headers = requestHeaders(cfg, { "Content-Type": "application/json", ...(stream && { Accept: "text/event-stream" }) });
 	const finish = (url, body) => ({ url, headers, body: JSON.stringify({ ...body, ...cfg.body }) });
 	if (cfg.format === "anthropic") {
 		const body = {
@@ -234,6 +259,12 @@ export function buildRequest(cfg, system, messages, { maxTokens = cfg.maxTokens,
 			...(stream && { stream: true }),
 		};
 		setTools(body, tools, serverTools, t => ({ name: t.name, description: t.description, input_schema: t.parameters }));
+		if (serverTools?.some(t => /^web_fetch/i.test(t?.type ?? ""))) {
+			const existing = headerOf(headers, "anthropic-beta");
+			const values = existing ? existing.split(",").map(s => s.trim()).filter(Boolean) : [];
+			if (!values.includes(ANTHROPIC_WEB_FETCH_BETA)) values.push(ANTHROPIC_WEB_FETCH_BETA);
+			headers = mergeHeaders(headers, { "anthropic-beta": values.join(",") });
+		}
 		return finish(endpoint(cfg.baseURL, "/messages"), body);
 	}
 	if (cfg.format === "gemini") {
@@ -368,11 +399,20 @@ export function extractAnnotations(json, out = [], seen = new Set()) {
 		for (const block of json.content) {
 			collect(block?.citations);
 			if (block?.type === "web_search_tool_result") collect(block?.content);
+			if (block?.type === "web_fetch_tool_result" && block.content?.type === "web_fetch_result") push({ url: block.content.url, title: block.content.content?.title });
 		}
 	}
 	if (json?.type === "content_block_delta" && json.delta?.type === "citations_delta") push(json.delta.citation);
 	const chunks = json?.candidates?.[0]?.groundingMetadata?.groundingChunks;
 	if (Array.isArray(chunks)) for (const chunk of chunks) if (chunk?.web) push({ url: chunk.web.uri, title: chunk.web.title });
+	const urlMeta = json?.candidates?.[0]?.urlContextMetadata?.urlMetadata ?? json?.candidates?.[0]?.url_context_metadata?.url_metadata;
+	if (Array.isArray(urlMeta)) {
+		for (const item of urlMeta) {
+			const status = item?.urlRetrievalStatus ?? item?.url_retrieval_status;
+			const url = item?.retrievedUrl ?? item?.retrieved_url;
+			if (url && (!status || status === "URL_RETRIEVAL_STATUS_SUCCESS")) push({ url });
+		}
+	}
 	collect(json?.citations);
 	return out;
 }

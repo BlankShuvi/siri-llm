@@ -343,3 +343,35 @@ test("请求脚本（打包后）：DeepSeek 打开联网搜索后带联网工�
 	assert.deepEqual(up.requests[0].body.tools, [{ type: "deepseek_web_search" }, { type: "deepseek_read_url" }]);
 	assert.deepEqual(up.requests[0].body.thinking, { type: "disabled" });
 });
+
+test("请求脚本（打包后）：PDF 文件附件 + 远程图片 + 关闭联网时的指定网页抓取全链路通过", async t => {
+	const png = fakePng(64, 64, 16);
+	const up = await startUpstream((req, res) => {
+		if (req.method === "GET" && req.url === "/img.png") {
+			res.writeHead(200, { "content-type": "image/png" });
+			return res.end(Buffer.from(png));
+		}
+		if (req.method === "GET" && req.url === "/page") {
+			res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+			return res.end("<html><head><title>打包测试页</title></head><body><p>网页里的真实内容</p></body></html>");
+		}
+		return reply(res, openaiReply("已读 PDF、远程图和网页"));
+	});
+	t.after(() => up.close());
+	const surge = createSurge();
+	const argument = argString({ Provider: "relay", RelayURL: `${up.url}/v1`, RelayModel: "m", RelayKey: "k" });
+	const body = siriBody([
+		{ type: "file", file: { filename: "demo.pdf", file_data: "data:application/pdf;base64,JVBERg==" } },
+		{ type: "image_url", image_url: { url: `${up.url}/img.png` } },
+		{ type: "text", text: `结合附件总结 ${up.url}/page` },
+	]);
+	const out = await runBundle("SiriLLM.request.js", { surge, body, argument });
+	const frames = parseFrames(out.response.body);
+	assert.equal(joinDeltas(frames).json.content, "已读 PDF、远程图和网页");
+	assert.equal(frames.filter(f => f.event.endsWith("text.annotations[].added")).length, 1);
+	const chatReq = up.requests.find(r => r.url.endsWith("/chat/completions"));
+	assert.equal(chatReq.body.messages[1].content[0].type, "file");
+	assert.equal(chatReq.body.messages[1].content[1].type, "image_url");
+	assert.match(chatReq.body.messages[1].content[1].image_url.url, /^data:image\/png;base64,/);
+	assert.match(chatReq.body.messages[1].content[3].text, /网页里的真实内容/);
+});
