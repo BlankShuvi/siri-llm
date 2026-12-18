@@ -6,14 +6,15 @@ import { isGeminiURL } from "./urls.mjs";
  * 官方依据：
  * - Gemini（对话与绘图）: https://ai.google.dev/gemini-api/docs/thinking
  *   - gemini-4-neon / gemini-4-hydrogen: low / medium / high(默认) / xhigh（minimal 会 400）
- *   - gemini-4-carbon: low / medium(默认) / high / xhigh（minimal 会 400）
+ *   - gemini-4-carbon: low / medium(默认) / high（minimal 会 400）
  *   - gemini-3.8-flash: low / medium(默认) / high
  *   - gemini-3.6-flash: minimal / low / medium(默认) / high
  *   - gemini-3.5-flash-lite / gemini-3.1-flash-lite: minimal(默认) / low / medium / high
- *   - gemini-3-pro / gemini-3.1-pro: low / medium / high(默认)（不支持 minimal）
- *   - gemini-3-flash: minimal / low / medium(默认) / high
- *   - gemini-nano-banana-3 / gemini-nano-banana-2.1: minimal / low / medium(默认) / high
- *   - gemini-3.1-flash-image: minimal(默认) / high
+ *   - gemini-3-pro: low / high(默认)（不支持 minimal）
+ *   - gemini-3.1-pro: low / medium / high(默认)（不支持 minimal）
+ *   - gemini-3-flash: minimal / low / medium / high(默认)
+ *   - gemini-nano-banana-3 / gemini-nano-banana-2.1: minimal / medium(默认) / high
+ *   - gemini-3.1-flash-image / gemini-3.1-flash-lite-image: minimal(默认) / high
  *   - gemini-3-pro-image: 官方固定 high，不支持修改
  * - OpenAI: https://developers.openai.com/api/docs/guides/reasoning
  *   - gpt-6-luna: none / minimal / low / medium(默认) / high / xhigh / max
@@ -27,7 +28,7 @@ import { isGeminiURL } from "./urls.mjs";
  * - xAI / Grok: https://docs.x.ai/docs/guides/reasoning
  *   - grok-4.7 / grok-4.6: low / medium / high(默认) / xhigh（none 会 400）
  *   - grok-4.5: low / medium / high(默认)（none 会 400，xhigh 按 high 处理）
- *   - grok-4.4 / grok-4.3: none / low(4.3 默认) / medium / high
+ *   - grok-4.3: none / low(默认) / medium
  *   - grok-3-mini: low / medium / high
  *   - grok-imagine*: 绘图接口无思考强度参数
  * - Anthropic / Claude: https://docs.claude.com/en/build-with-claude/effort
@@ -45,20 +46,21 @@ import { isGeminiURL } from "./urls.mjs";
 export const THINKING_CATALOG = [
 	// Gemini 绘图
 	{ match: "^gemini-3-pro-image", scope: "image", levels: null, fixed: "high", default: "high", note: "官方固定为 high，不支持调整" },
-	{ match: "^gemini-3\\.1-flash-image", scope: "image", levels: ["minimal", "high"], default: "minimal", preset: "minimal" },
-	{ match: "^gemini-nano-banana-(?:3|2\\.1)", scope: "image", levels: ["minimal", "low", "medium", "high"], default: "medium", preset: "minimal" },
+	{ match: "^gemini-3\\.1-flash(?:-lite)?-image", scope: "image", levels: ["minimal", "high"], default: "minimal", preset: "minimal" },
+	{ match: "^gemini-nano-banana-(?:3|2\\.1)", scope: "image", levels: ["minimal", "medium", "high"], default: "medium", preset: "minimal" },
 	// Gemini 对话
 	{ match: "^gemini-4-(?:neon|hydrogen)", scope: "chat", levels: ["low", "medium", "high", "xhigh"], default: "high", preset: "low" },
-	{ match: "^gemini-4-carbon", scope: "chat", levels: ["low", "medium", "high", "xhigh"], default: "medium", preset: "low" },
+	{ match: "^gemini-4-carbon", scope: "chat", levels: ["low", "medium", "high"], default: "medium", preset: "low" },
 	{ match: "^gemini-3\\.8-flash", scope: "chat", levels: ["low", "medium", "high"], default: "medium", preset: "low" },
 	{ match: "^gemini-3\\.6-flash", scope: "chat", levels: ["minimal", "low", "medium", "high"], default: "medium", preset: "low" },
 	{ match: "^gemini-3\\.5-flash-lite", scope: "chat", levels: ["minimal", "low", "medium", "high"], default: "minimal" },
 	{ match: "^gemini-3\\.1-flash-lite", scope: "chat", levels: ["minimal", "low", "medium", "high"], default: "minimal" },
-	{ match: "^gemini-3(?:\\.1)?-pro(?!.*image)", scope: "chat", levels: ["low", "medium", "high"], default: "high", preset: "low" },
-	{ match: "^gemini-3-flash(?!.*image)", scope: "chat", levels: ["minimal", "low", "medium", "high"], default: "medium", preset: "low" },
+	{ match: "^gemini-3-pro(?!.*image)", scope: "chat", levels: ["low", "high"], default: "high", preset: "low" },
+	{ match: "^gemini-3\\.1-pro(?!.*image)", scope: "chat", levels: ["low", "medium", "high"], default: "high", preset: "low" },
+	{ match: "^gemini-3-flash(?!.*image)", scope: "chat", levels: ["minimal", "low", "medium", "high"], default: "high", preset: "low" },
 	// OpenAI 绘图与对话
 	{ match: "^(?:gpt-image|dall-e)", scope: "image", levels: null, unsupported: true, note: "OpenAI 绘图接口不支持思考强度" },
-	{ match: "^gpt-6-luna", scope: "chat", levels: ["none", "minimal", "low", "medium", "high", "xhigh", "max"], default: "medium" },
+	{ match: "^gpt-6-luna", scope: "chat", levels: ["none", "minimal", "low", "medium", "high", "xhigh", "max"], default: "medium", preset: "low" },
 	{ match: "^gpt-6\\.2-sol", scope: "chat", levels: ["low", "medium", "high", "xhigh", "max"], default: "medium" },
 	{ match: "^gpt-5\\.[24]-pro", scope: "chat", levels: ["medium", "high", "xhigh"], default: "high" },
 	{ match: "^gpt-5\\.[24](?!-pro)", scope: "chat", levels: ["none", "low", "medium", "high", "xhigh"], default: "medium" },
@@ -69,7 +71,7 @@ export const THINKING_CATALOG = [
 	{ match: "^grok-imagine", scope: "image", levels: null, unsupported: true, note: "Grok 绘图接口不支持思考强度" },
 	{ match: "^grok-4\\.[67](?:$|[-_])", scope: "chat", levels: ["low", "medium", "high", "xhigh"], default: "high", preset: "low" },
 	{ match: "^grok-4\\.5(?:$|[-_])", scope: "chat", levels: ["low", "medium", "high"], default: "high", preset: "low" },
-	{ match: "^grok-4\\.[34](?:$|[-_])", scope: "chat", levels: ["none", "low", "medium", "high"], default: "low", preset: "low" },
+	{ match: "^grok-4\\.3(?:$|[-_])", scope: "chat", levels: ["none", "low", "medium"], default: "low", preset: "low" },
 	{ match: "^grok-3-mini", scope: "chat", levels: ["low", "medium", "high"], default: "low" },
 	// Anthropic / Claude 对话
 	{ match: "^claude-(?:opus|haiku)-5-5", scope: "chat", levels: ["low", "medium", "high", "xhigh", "max"], default: "medium" },

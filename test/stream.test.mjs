@@ -1,0 +1,516 @@
+import assert from "node:assert/strict";
+import http from "node:http";
+import { basename } from "node:path";
+import { test } from "node:test";
+import vm from "node:vm";
+import { build } from "esbuild";
+import "./surge-global.mjs";
+import { bundleOptions } from "../bundle-options.mjs";
+import { bytesToBase64 } from "../src/bytes.mjs";
+import { deployCloudflareWorker } from "../src/cf-deploy.mjs";
+import { IMAGE_HOST, IMAGE_PATH, SIRI_HOST } from "../src/constants.mjs";
+import { readSettings } from "../src/settings.mjs";
+import { SIRI_VISION_MODEL_ID } from "../src/siri.mjs";
+import { startNodeWorker } from "../worker/node.mjs";
+import { createMemoryStore } from "../worker/store.mjs";
+import { argString, composeBody, fakePng, joinDeltas, parseFrames, siriBody, startUpstream } from "./helpers.mjs";
+import { openPanel } from "./panel-harness.mjs";
+import { createQuantumultX } from "./platform-env.mjs";
+import { createSurge } from "./surge-env.mjs";
+import { surge as globalSurge } from "./surge-global.mjs";
+
+const { outputFiles } = await build({ ...bundleOptions, write: false, logLevel: "silent" });
+const code = Object.fromEntries(outputFiles.map(file => [basename(file.path), file.text]));
+
+function runBundle(env, file, { argument, body, url = `https://${SIRI_HOST}/v1/sessions/responses`, headers = {}, method = "POST", logs = [] }) {
+	env.done.length = 0;
+	const quietTimeout = (fn, ms, ...args) => {
+		const timer = setTimeout(fn, ms, ...args);
+		timer.unref?.();
+		return timer;
+	};
+	const sandbox = {
+		setTimeout: quietTimeout,
+		clearTimeout,
+		...env.globals,
+		console: { log: (...args) => logs.push(args.join(" ")) },
+		$argument: argument,
+		$request: { url, method, headers, body: body === undefined || typeof body === "string" ? body : JSON.stringify(body) },
+	};
+	vm.createContext(sandbox);
+	vm.runInContext(code[file], sandbox, { filename: file });
+	return env.waitDone();
+}
+
+/** 启动模拟流式 SSE 上游（支持按顺序分块推送并记录收到的请求） */
+function startStreamLLM(handler) {
+	const requests = [];
+	const server = http.createServer(async (req, res) => {
+		const chunks = [];
+		for await (const chunk of req) chunks.push(chunk);
+		const raw = Buffer.concat(chunks).toString();
+		let body = raw;
+		try {
+			body = JSON.parse(raw);
+		} catch {}
+		requests.push({ method: req.method, url: req.url, headers: req.headers, body });
+		await handler(req, res, body, requests.length);
+	});
+	return new Promise(resolve => {
+		server.listen(0, "127.0.0.1", () => {
+			const { port } = server.address();
+			resolve({
+				url: `http://127.0.0.1:${port}`,
+				requests,
+				close: () =>
+					new Promise(done => {
+						server.closeAllConnections?.();
+						server.close(done);
+					}),
+			});
+		});
+	});
+}
+
+const sseChunk = obj => `data: ${JSON.stringify(obj)}\n\n`;
+
+/** 模拟代理内核：按 $done({ url, headers, body }) 透明转发并逐块读取 SSE 响应 */
+async function proxyForward(donePayload, method = "POST") {
+	const response = await fetch(donePayload.url, { method, headers: donePayload.headers, ...(donePayload.body !== undefined && { body: donePayload.body }) });
+	const chunks = [];
+	if (response.body) {
+		const decoder = new TextDecoder();
+		for await (const chunk of response.body) chunks.push(decoder.decode(chunk, { stream: true }));
+	}
+	return { status: response.status, headers: response.headers, chunks, text: chunks.join("") };
+}
+
+test("端到端流式对话 + 加密多轮追问 + 思考过滤 + 联网引用卡片", async t => {
+	const llm = await startStreamLLM(async (_, res, body, callIndex) => {
+		assert.equal(body.stream, true, "流式模式向上游发 stream:true");
+		res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8" });
+		if (callIndex === 1) {
+			res.write(sseChunk({ choices: [{ delta: { content: "<think>内部推理" } }] }));
+			await new Promise(r => setTimeout(r, 15));
+			res.write(sseChunk({ choices: [{ delta: { content: "</think>流式第一段，" } }] }));
+			await new Promise(r => setTimeout(r, 15));
+			res.write(sseChunk({ choices: [{ delta: { content: "流式第二段。", annotations: [{ type: "url_citation", url_citation: { url: "https://example.com/news", title: "示例新闻" } }] } }] }));
+		} else {
+			res.write(sseChunk({ choices: [{ delta: { content: "记住上一句了" } }] }));
+		}
+		res.end("data: [DONE]\n\n");
+	});
+	const store = createMemoryStore();
+	const worker = await startNodeWorker({ port: 0, token: "stream-secret-token-1234", store });
+	t.after(async () => {
+		await llm.close();
+		await worker.close();
+	});
+
+	const surge = createSurge();
+	const logs = [];
+	const argument = argString({
+		Provider: "relay",
+		RelayURL: `${llm.url}/v1`,
+		RelayModel: "stream-model",
+		RelayKey: "sk-llm-key",
+		StreamURL: worker.url,
+		StreamToken: "stream-secret-token-1234",
+		LogLevel: "ALL",
+	});
+
+	// 第一轮提问：代理脚本改写转发（不返回 response），清理千问认证头并更新 Host
+	const forward1 = await runBundle(surge, "SiriLLM.request.js", {
+		argument,
+		logs,
+		body: siriBody([{ type: "text", text: "嘿Siri问千问今天怎么样" }]),
+		headers: { Authorization: "Bearer qwen-jwt", Host: SIRI_HOST, "User-Agent": "Siri/1.0" },
+	});
+	assert.equal(forward1.response, undefined, "流式模式不返回本地 response");
+	assert.equal(forward1.url, `${worker.url}/v1/stream`);
+	assert.equal(forward1.headers.Host, new URL(worker.url).host);
+	assert.equal(forward1.headers.Authorization, "Bearer stream-secret-token-1234");
+	assert.ok(!forward1.body.includes("qwen-jwt"), "不泄露千问认证头");
+	assert.ok(!logs.join("\n").includes("stream-secret-token-1234"), "日志不泄露流式令牌");
+	assert.ok(!logs.join("\n").includes("sk-llm-key"), "日志不泄露模型密钥");
+
+	const res1 = await proxyForward(forward1);
+	assert.equal(res1.status, 200);
+	assert.ok(res1.chunks.length >= 2, `响应按多个块流式到达（收到 ${res1.chunks.length} 块）`);
+	const frames1 = parseFrames(res1.text);
+	assert.equal(joinDeltas(frames1).json.content, "流式第一段，流式第二段。");
+	const cites = frames1.filter(f => f.event.endsWith("text.annotations[].added"));
+	assert.equal(cites.length, 1);
+	assert.equal(cites[0].data[cites[0].event].annotation.url_citation.url, "https://example.com/news");
+
+	// 核验云端存储里全是密文，不含对话明文
+	const sessionId = frames1.find(f => f.event === "session.created").data["session.created"].id;
+	await new Promise(r => setTimeout(r, 20));
+	const storedCipher = await store.getText(`sess:${sessionId}`);
+	assert.ok(storedCipher && !storedCipher.includes("流式第一段"), "Worker 存储的会话已加密，不含明文");
+
+	// 第二轮追问：客户端只发新一句，Worker 自动用端侧临时密钥解密接上前文
+	const forward2 = await runBundle(surge, "SiriLLM.request.js", {
+		argument,
+		url: `https://${SIRI_HOST}/v1/sessions/${sessionId}/responses`,
+		body: { ...siriBody([{ type: "text", text: "接着说说" }]), previous_choice_id: "choice_1" },
+	});
+	const res2 = await proxyForward(forward2);
+	const frames2 = parseFrames(res2.text);
+	assert.equal(frames2[0].event, "session.response.created", "追问不再发 session.created");
+	assert.equal(joinDeltas(frames2).json.content, "记住上一句了");
+	assert.deepEqual(llm.requests[1].body.messages.slice(1), [
+		{ role: "user", content: "今天怎么样" },
+		{ role: "assistant", content: "流式第一段，流式第二段。" },
+		{ role: "user", content: "接着说说" },
+	]);
+});
+
+test("端到端流式写作工具与视觉智能", async t => {
+	const llm = await startStreamLLM(async (_, res, body) => {
+		res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8" });
+		const isVision = JSON.stringify(body.messages).includes("image_url");
+		if (isVision) {
+			res.write(sseChunk({ choices: [{ delta: { content: "这是一只橘猫。正在晒太阳。" } }] }));
+		} else {
+			res.write(sseChunk({ choices: [{ delta: { content: "尊敬的客户：\n感谢来信。\n@" } }] }));
+			res.write(sseChunk({ choices: [{ delta: { content: "@@\n更简短\n更礼貌\n英文版" } }] }));
+		}
+		res.end("data: [DONE]\n\n");
+	});
+	const worker = await startNodeWorker({ port: 0 });
+	t.after(async () => {
+		await llm.close();
+		await worker.close();
+	});
+
+	const surge = createSurge();
+	const argument = argString({ Provider: "relay", RelayURL: `${llm.url}/v1`, RelayModel: "m", RelayKey: "k", StreamURL: worker.url });
+
+	// 写作工具
+	const fCompose = await runBundle(surge, "SiriLLM.request.js", { argument, body: composeBody([{ type: "text", text: "写一封回复" }]), headers: { "User-Agent": "WritingTools/1.0" } });
+	const rCompose = await proxyForward(fCompose);
+	assert.deepEqual(joinDeltas(parseFrames(rCompose.text)).json, { body: "尊敬的客户：\n感谢来信。", refinements: ["更简短", "更礼貌", "英文版"] });
+
+	// 视觉智能
+	const fVision = await runBundle(surge, "SiriLLM.request.js", {
+		argument,
+		body: siriBody([{ type: "image_url", image_url: { url: "data:image/jpeg;base64,QUJD" } }]),
+		headers: { "User-Agent": "VisualIntelligence/1.0" },
+	});
+	const rVision = await proxyForward(fVision);
+	const vFrames = parseFrames(rVision.text);
+	assert.equal(joinDeltas(vFrames).json.content, "这是一只橘猫。正在晒太阳。");
+	assert.equal(joinDeltas(vFrames).json.summary, "这是一只橘猫");
+	assert.equal(vFrames.at(-1).data["session.response.done"].model, SIRI_VISION_MODEL_ID);
+});
+
+test("端到端流式画图：先吐进度事件，再经图片脚本透明转发取回原图字节", async t => {
+	const png = fakePng(512, 512, 1600);
+	const llm = await startStreamLLM(async (req, res) => {
+		if (req.url.endsWith("/images/generations")) {
+			await new Promise(r => setTimeout(r, 25));
+			res.writeHead(200, { "Content-Type": "application/json" });
+			return res.end(JSON.stringify({ data: [{ b64_json: bytesToBase64(png) }] }));
+		}
+		res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8" });
+		res.write(sseChunk({ choices: [{ delta: { tool_calls: [{ index: 0, function: { name: "generate_image", arguments: '{"prompt":"a cute fox",' } }] } }] }));
+		res.write(sseChunk({ choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '"caption":"画了一只小狐狸"}' } }] } }] }));
+		res.end("data: [DONE]\n\n");
+	});
+	const worker = await startNodeWorker({ port: 0, token: "img-tok" });
+	t.after(async () => {
+		await llm.close();
+		await worker.close();
+	});
+
+	const surge = createSurge();
+	const argument = argString({ Provider: "relay", RelayURL: `${llm.url}/v1`, RelayModel: "m", RelayKey: "k", ImageProvider: "relay", ImageModel: "img", StreamURL: worker.url, StreamToken: "img-tok" });
+	const forward = await runBundle(surge, "SiriLLM.request.js", { argument, body: siriBody([{ type: "text", text: "画一只小狐狸" }]) });
+	const res = await proxyForward(forward);
+	const frames = parseFrames(res.text);
+	assert.ok(frames.some(f => f.event.endsWith("image_generator_call.generating")));
+	assert.equal(joinDeltas(frames).json.content, "画了一只小狐狸");
+	const imgUrl = frames.find(f => f.event.endsWith("images[].added")).data["session.response.choices[].items[].image_generator_call.images[].added"].image.url;
+	assert.ok(imgUrl.startsWith(`https://${IMAGE_HOST}${IMAGE_PATH}`));
+
+	// Siri 来取图时本地没有 -> SiriLLM.image.js 透明转发到 Worker 取回字节
+	const imgForward = await runBundle(surge, "SiriLLM.image.js", { argument, url: imgUrl, method: "GET" });
+	assert.equal(imgForward.response, undefined, "本地无图时转发到 Worker");
+	assert.ok(imgForward.url.startsWith(`${worker.url}/v1/images/`));
+	assert.equal(imgForward.headers.Authorization, "Bearer img-tok");
+	const fetched = await fetch(imgForward.url, { headers: imgForward.headers });
+	assert.equal(fetched.status, 200);
+	assert.equal(fetched.headers.get("content-type"), "image/png");
+	assert.ok(Buffer.from(await fetched.arrayBuffer()).equals(Buffer.from(png)));
+});
+
+test("工具被拒降级、令牌校验、EnableStream=0 与 Quantumult X 自动退回本地非流式", async t => {
+	let attempts = 0;
+	const llm = await startStreamLLM(async (_, res) => {
+		attempts++;
+		if (attempts === 1) {
+			res.writeHead(400, { "Content-Type": "application/json" });
+			return res.end(JSON.stringify({ error: { message: "tools are not supported" } }));
+		}
+		res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8" });
+		res.end(sseChunk({ choices: [{ delta: { content: "降级后成功" } }] }) + "data: [DONE]\n\n");
+	});
+	const worker = await startNodeWorker({ port: 0, token: "right-token" });
+	t.after(async () => {
+		await llm.close();
+		await worker.close();
+	});
+
+	// 令牌不对直接 401
+	const badAuth = await fetch(`${worker.url}/health`, { headers: { Authorization: "Bearer wrong" } });
+	assert.equal(badAuth.status, 401);
+
+	// 工具被拒自动降级并流式返回
+	const surge = createSurge();
+	const arg = argString({ Provider: "relay", RelayURL: `${llm.url}/v1`, RelayModel: "m", RelayKey: "k", ImageProvider: "relay", ImageModel: "img", StreamURL: worker.url, StreamToken: "right-token" });
+	const fwd = await runBundle(surge, "SiriLLM.request.js", { argument: arg, body: siriBody([{ type: "text", text: "你好" }]) });
+	const res = await proxyForward(fwd);
+	assert.equal(joinDeltas(parseFrames(res.text)).json.content, "降级后成功");
+	assert.equal(attempts, 2);
+
+	// EnableStream=0 与 Quantumult X 均自动走本地非流式
+	const nonStreamLLM = await startUpstream((_, r) => {
+		r.writeHead(200, { "Content-Type": "application/json" });
+		r.end(JSON.stringify({ choices: [{ message: { content: "本地回答" } }] }));
+	});
+	t.after(() => nonStreamLLM.close());
+
+	const pausedArg = argString({ Provider: "relay", RelayURL: `${nonStreamLLM.url}/v1`, RelayModel: "m", RelayKey: "k", StreamURL: worker.url, EnableStream: "0" });
+	const pausedOut = await runBundle(surge, "SiriLLM.request.js", { argument: pausedArg, body: siriBody([{ type: "text", text: "你好" }]) });
+	assert.equal(joinDeltas(parseFrames(pausedOut.response.body)).json.content, "本地回答");
+
+	const qx = createQuantumultX();
+	qx.store.set("SiriLLMSettings", JSON.stringify({ Provider: "relay", RelayURL: `${nonStreamLLM.url}/v1`, RelayModel: "m", RelayKey: "k", StreamURL: worker.url, EnableStream: "1" }));
+	const qxOut = await runBundle(qx, "SiriLLM.request.js", { body: siriBody([{ type: "text", text: "你好" }]) });
+	assert.equal(joinDeltas(parseFrames(qxOut.body)).json.content, "本地回答");
+});
+
+test("设置面板「流式输出」卡片：测试流式（含受限地区提醒）、令牌遮蔽不泄露、开关保存", async t => {
+	const mockHealth = await startUpstream((req, res) => {
+		if (req.headers.authorization !== "Bearer secret-stream-tok-9999") {
+			res.writeHead(401, { "Content-Type": "application/json" });
+			return res.end(JSON.stringify({ ok: false }));
+		}
+		res.writeHead(200, { "Content-Type": "application/json" });
+		res.end(JSON.stringify({ ok: true, v: 1, region: "HKG", storage: "durable-object" }));
+	});
+	t.after(() => mockHealth.close());
+
+	const panel = await openPanel({ args: { Provider: "grok", GrokKey: "xai-abcdefghijkl" } });
+	panel.go("设置");
+	panel.type(panel.input("流式输出", "服务地址"), mockHealth.url);
+	panel.type(panel.input("流式输出", "访问令牌"), "secret-stream-tok-9999");
+	panel.button("测试流式").click();
+	await panel.settle();
+	const result = panel.section("流式输出").querySelector(".result");
+	assert.ok(result.hasClass("good"));
+	assert.match(result.querySelector(".meta").textContent, /连通.*节点 HKG.*存储 durable-object/);
+	assert.match(result.querySelector(".reply").textContent, /受限地区节点（HKG）/);
+
+	panel.button("保存").click();
+	await panel.settle();
+	assert.equal(panel.input("流式输出", "访问令牌").attrs.placeholder, "已填写 secr…9999");
+	assert.ok(!panel.dump().includes("secret-stream-tok-9999"), "页面不泄露流式令牌明文");
+});
+
+test("一键部署到 Cloudflare：自动查账号、开通子域、上传 Worker（含重试更新）并回填保存，不泄露 CF 令牌", async t => {
+	const fakeWorkerCode = `export class SiriStreamStore {} export default { fetch() {} }; ${"//".repeat(600)}`;
+	let hasSubdomain = false;
+	let uploadCount = 0;
+	let seenMetadata = [];
+	const cf = await startStreamLLM(async (req, res, body) => {
+		if (req.url === "/worker.js") {
+			res.writeHead(200, { "Content-Type": "application/javascript" });
+			return res.end(fakeWorkerCode);
+		}
+		if (req.url === "/health") {
+			res.writeHead(200, { "Content-Type": "application/json" });
+			return res.end(JSON.stringify({ ok: true, v: 1, region: "NRT", storage: "durable-object" }));
+		}
+		if (req.headers.authorization !== "Bearer cf-live-secret-token-abcdef") {
+			res.writeHead(401, { "Content-Type": "application/json" });
+			return res.end(JSON.stringify({ success: false, errors: [{ code: 10000, message: "Authentication error" }] }));
+		}
+		if (req.url.startsWith("/client/v4/accounts?per_page=10")) {
+			res.writeHead(200, { "Content-Type": "application/json" });
+			return res.end(JSON.stringify({ success: true, result: [{ id: "a".repeat(32) }] }));
+		}
+		if (req.url === `/client/v4/accounts/${"a".repeat(32)}/workers/subdomain` && req.method === "GET") {
+			if (!hasSubdomain) {
+				res.writeHead(404, { "Content-Type": "application/json" });
+				return res.end(JSON.stringify({ success: false, errors: [{ message: "not found" }] }));
+			}
+			res.writeHead(200, { "Content-Type": "application/json" });
+			return res.end(JSON.stringify({ success: true, result: { subdomain: "my-demo" } }));
+		}
+		if (req.url === `/client/v4/accounts/${"a".repeat(32)}/workers/subdomain` && req.method === "PUT") {
+			hasSubdomain = true;
+			res.writeHead(200, { "Content-Type": "application/json" });
+			return res.end(JSON.stringify({ success: true, result: { subdomain: body.subdomain } }));
+		}
+		if (req.url === `/client/v4/accounts/${"a".repeat(32)}/workers/scripts/siri-llm-stream` && req.method === "PUT") {
+			uploadCount++;
+			const metaMatch = /name="metadata"\r\nContent-Type: application\/json\r\n\r\n([\s\S]*?)\r\n--/.exec(String(body));
+			const meta = JSON.parse(metaMatch[1]);
+			seenMetadata.push(meta);
+			// 第二次部署模拟 v1 migration 已存在，验证自动去掉 migrations 重试更新
+			if (uploadCount === 2 && meta.migrations) {
+				res.writeHead(400, { "Content-Type": "application/json" });
+				return res.end(JSON.stringify({ success: false, errors: [{ code: 10074, message: "migration tag v1 already applied" }] }));
+			}
+			res.writeHead(200, { "Content-Type": "application/json" });
+			return res.end(JSON.stringify({ success: true, result: { id: "siri-llm-stream" } }));
+		}
+		if (req.url === `/client/v4/accounts/${"a".repeat(32)}/workers/scripts/siri-llm-stream/subdomain` && req.method === "POST") {
+			res.writeHead(200, { "Content-Type": "application/json" });
+			return res.end(JSON.stringify({ success: true, result: { enabled: true } }));
+		}
+		res.writeHead(404);
+		res.end();
+	});
+	t.after(() => cf.close());
+
+	// 1) 无效令牌报错
+	const invalid = await deployCloudflareWorker({ cfToken: "bad-token-1234567890", cfApi: `${cf.url}/client/v4`, workerUrl: `${cf.url}/worker.js` });
+	assert.equal(invalid.ok, false);
+	assert.match(invalid.error, /无效或权限不足/);
+
+	// 2) 全新账号首次部署（自动开通子域 + 绑定 SQLite DO + 自动生成 32 位随机访问令牌）
+	const first = await deployCloudflareWorker({ cfToken: "cf-live-secret-token-abcdef", cfApi: `${cf.url}/client/v4`, workerUrl: `${cf.url}/worker.js` });
+	assert.equal(first.ok, true);
+	assert.match(first.url, /^https:\/\/siri-llm-stream\.siri-llm-[0-9a-f]{8}\.workers\.dev$/);
+	assert.match(first.streamToken, /^[0-9a-f]{32}$/);
+	assert.equal(first.storage, "durable-object");
+	assert.deepEqual(seenMetadata[0].migrations, { tag: "v1", new_sqlite_classes: ["SiriStreamStore"] });
+
+	// 3) 设置面板 UI 走通一键部署弹层（含重复部署自动去 migration 更新 + 自动保存 + 不泄露 CF 令牌）
+	const prevRoute = globalSurge.route;
+	globalSurge.route = url => {
+		if (url.startsWith("https://api.cloudflare.com")) return url.replace("https://api.cloudflare.com", cf.url);
+		if (url.includes("cloudflare-worker.js")) return `${cf.url}/worker.js`;
+		if (url.endsWith("/health")) return `${cf.url}/health`;
+		return url;
+	};
+	t.after(() => {
+		globalSurge.route = prevRoute;
+	});
+
+	const panel = await openPanel({ args: { Provider: "grok", GrokKey: "xai-abcdefghijkl" } });
+	panel.go("设置");
+	panel.button("一键部署到 Cloudflare").click();
+	assert.ok(panel.sheet(), "弹出 Cloudflare 一键部署向导");
+	const inputs = panel.sheet().findAll(el => el.tagName === "INPUT");
+	panel.type(inputs[0], "cf-live-secret-token-abcdef");
+	panel.button("开始部署并启用").click();
+	await panel.settle();
+
+	assert.equal(panel.sheet(), null, "部署成功后自动关闭弹层");
+	assert.equal(panel.toast().textContent, "流式服务已部署并启用");
+	const saved = readSettings();
+	assert.equal(saved.EnableStream, "1");
+	assert.equal(saved.StreamURL, "https://siri-llm-stream.my-demo.workers.dev");
+	assert.match(saved.StreamToken, /^[0-9a-f]{32}$/);
+	assert.ok(!JSON.stringify(saved).includes("cf-live-secret-token-abcdef"), "CF 令牌绝不落盘");
+	assert.ok(!panel.dump().includes("cf-live-secret-token-abcdef"), "CF 令牌绝不留在页面");
+	assert.ok(!panel.dump().includes(saved.StreamToken), "生成的流式访问令牌不以明文显示在页面");
+	assert.equal(seenMetadata.at(-1).migrations, undefined, "重复部署自动去掉已执行的 migrations 重试成功");
+});
+
+test("端到端流式：Gemini 原生流式、toolsExclusive 路由联网切换、视觉联网与连续改图（image_ref）", async t => {
+	const png1 = fakePng(512, 512, 1600);
+	const png2 = fakePng(512, 512, 1700);
+	const seen = [];
+	const worker = await startNodeWorker({
+		port: 0,
+		fetchImpl: async (url, init) => {
+			const body = init?.body ? JSON.parse(init.body) : null;
+			seen.push({ url: String(url), body });
+			const u = String(url);
+			// Gemini 原生对话流式接口（含 toolsExclusive 首轮调 search_web -> 二轮 google_search 流式）
+			if (u.includes(":streamGenerateContent?alt=sse")) {
+				if (body.tools?.some(item => item.functionDeclarations)) {
+					const payload = sseChunk({ candidates: [{ content: { parts: [{ functionCall: { name: "search_web", args: { query: "今日天气" } } }] } }] });
+					return new Response(payload, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+				}
+				const payload =
+					sseChunk({ candidates: [{ content: { parts: [{ text: "草稿", thought: true }, { text: "今天晴，" }] } }] }) +
+					sseChunk({
+						candidates: [
+							{
+								content: { parts: [{ text: "25 度。" }] },
+								finishReason: "STOP",
+								groundingMetadata: { groundingChunks: [{ web: { uri: "https://weather.example.com", title: "天气" } }] },
+							},
+						],
+					});
+				return new Response(payload, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+			}
+			// OpenAI 对话 + 连续改图（第 1 轮画图，第 2 轮基于 image_ref 调 /images/edits）
+			if (u.endsWith("/responses")) {
+				const turn = seen.filter(item => item.url.endsWith("/responses")).length;
+				const args = turn === 1 ? '{"prompt":"a red apple","caption":"画了一个红苹果"}' : '{"prompt":"change background to starry night","caption":"已换成星空背景"}';
+				const payload =
+					sseChunk({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", name: "generate_image", arguments: "" } }) +
+					sseChunk({ type: "response.function_call_arguments.done", output_index: 0, name: "generate_image", arguments: args });
+				return new Response(payload, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+			}
+			if (u.endsWith("/images/generations")) {
+				return new Response(JSON.stringify({ data: [{ b64_json: bytesToBase64(png1) }] }), { status: 200, headers: { "Content-Type": "application/json" } });
+			}
+			if (u.endsWith("/images/edits")) {
+				return new Response(JSON.stringify({ data: [{ b64_json: bytesToBase64(png2) }] }), { status: 200, headers: { "Content-Type": "application/json" } });
+			}
+			return new Response("not found", { status: 404 });
+		},
+	});
+	t.after(() => worker.close());
+
+	const surge = createSurge();
+
+	// 1) Gemini 原生 + WebSearch=1 + ImageProvider=gemini（toolsExclusive）：首轮路由 search_web -> 二轮 google_search 流式 + 来源卡片
+	const geminiArg = argString({ Provider: "gemini", GeminiKey: "g-key", WebSearch: "1", ImageProvider: "gemini", StreamURL: worker.url });
+	const fSearch = await runBundle(surge, "SiriLLM.request.js", { argument: geminiArg, body: siriBody([{ type: "text", text: "今天天气怎么样" }]) });
+	const rSearch = await proxyForward(fSearch);
+	const framesSearch = parseFrames(rSearch.text);
+	assert.equal(joinDeltas(framesSearch).json.content, "今天晴，25 度。");
+	assert.equal(framesSearch.filter(f => f.event.endsWith("text.annotations[].added")).length, 1);
+	assert.equal(seen[0].body.tools[0].functionDeclarations.map(d => d.name).join(","), "generate_image,search_web");
+	assert.deepEqual(seen[1].body.tools, [{ google_search: {} }]);
+
+	// 2) 视觉智能开启 WebSearch=1 时，流式转发也携带 google_search
+	const fVision = await runBundle(surge, "SiriLLM.request.js", {
+		argument: geminiArg,
+		body: siriBody([{ type: "image_url", image_url: { url: "data:image/jpeg;base64,QUJD" } }]),
+		headers: { "User-Agent": "VisualIntelligence/1.0" },
+	});
+	const rVision = await proxyForward(fVision);
+	assert.equal(joinDeltas(parseFrames(rVision.text)).json.content, "今天晴，25 度。");
+	assert.deepEqual(seen[2].body.tools, [{ google_search: {} }]);
+
+	// 3) 连续改图：第 1 轮画图写入 image_ref -> 第 2 轮追问自动从 Worker 存储读回原图并调用 /images/edits
+	const oaiArg = argString({ Provider: "openai", OpenAIKey: "sk-key", ImageProvider: "openai", StreamURL: worker.url });
+	const fDraw1 = await runBundle(surge, "SiriLLM.request.js", { argument: oaiArg, body: siriBody([{ type: "text", text: "画一个红苹果" }]) });
+	const rDraw1 = await proxyForward(fDraw1);
+	const framesDraw1 = parseFrames(rDraw1.text);
+	const sid = framesDraw1.find(f => f.event === "session.created").data["session.created"].id;
+	assert.equal(joinDeltas(framesDraw1).json.content, "画了一个红苹果");
+	await new Promise(r => setTimeout(r, 20));
+
+	const fDraw2 = await runBundle(surge, "SiriLLM.request.js", {
+		argument: oaiArg,
+		url: `https://${SIRI_HOST}/v1/sessions/${sid}/responses`,
+		body: { ...siriBody([{ type: "text", text: "把背景换成星空" }]), previous_choice_id: "c1" },
+	});
+	const rDraw2 = await proxyForward(fDraw2);
+	assert.equal(joinDeltas(parseFrames(rDraw2.text)).json.content, "已换成星空背景");
+	const editReq = seen.find(item => item.url.endsWith("/images/edits"));
+	assert.ok(editReq, "追问改图自动命中 /images/edits");
+	assert.equal(editReq.body.images.length, 1);
+	assert.ok(editReq.body.images[0].image_url.startsWith("data:image/png;base64,"));
+});

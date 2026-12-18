@@ -53,6 +53,28 @@ Surge、Loon、Quantumult X、Stash、Shadowrocket 通用：把 Siri 的通用�
 - Shadowrocket 更新模块后如果不再接管，重新创建一次 HTTPS 解密证书即可恢复。
 - Quantumult X 的脚本没法把请求原样放行：接管开关关了、请求看不懂时，脚本自己把原请求重发给千问，再把千问的回答交回去。
 
+## macOS
+
+Mac 上也能用，安装方法和手机一样。有两处不同：
+
+- **打开设置面板**：Mac 上没有「设置 → 千问 → 反馈与申诉」，直接在浏览器里打开 `https://oauth2-open.qianwen.com/gateway/oauth/banned`。
+- **证书要信任到「系统」级**：证书只信任在「登录」钥匙串（用户级）里时，Siri 会报「千问不可用」，设置面板的请求统计一直是 0。据反馈，实际向千问发请求的是系统扩展 `BlackPowderInferenceExtension`，它以系统账户 `_modelmanagerd` 运行（不是登录用户），不认用户级信任。
+
+用命令行把证书设为系统级信任（需要管理员密码，可能还会弹窗再确认一次）：
+
+```bash
+security find-certificate -c "证书名" -p ~/Library/Keychains/login.keychain-db > ~/ca.pem
+sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ~/ca.pem
+security dump-trust-settings -d
+```
+
+- 「证书名」是钥匙串里那张证书的名称，Shadowrocket 生成的以 `Shadowrocket` 开头。
+- 最后一条命令能列出这张证书，就算设好了。
+- 据反馈，在「钥匙串访问」里给「系统」钥匙串中的同一张证书设「始终信任」没有生效（写进去的仍是用户级信任），所以用命令行。
+- 系统级信任对这台 Mac 上的所有账户和系统组件生效。不用时，用 `sudo security remove-trusted-cert -d ~/ca.pem` 撤销。
+- 重新生成证书后，要再做一遍。
+- 以上是在 Shadowrocket（Mac 版 2.2.93，macOS 27.3）上遇到并解决的，其他工具的 Mac 版没验证过；如果也报「千问不可用」，先检查证书是不是系统级信任。
+
 ## 模块参数
 
 装好后在 Surge 的模块里点「参数」。想换模型，改 `Provider`（和对应的模型名）就行。
@@ -76,13 +98,16 @@ Surge、Loon、Quantumult X、Stash、Shadowrocket 通用：把 Siri 的通用�
 | `MaxTokens` | 回答最多多少 token，留空由服务商决定（Claude 默认 16000：它默认会先思考，思考也占这份额度，太小会把回答挤没） |
 | `Timeout` | 最多等多少秒，范围 10 到 110，默认 60。连接被对方断开（EOF、连接被重置之类）时，剩下的时间不少于 10 秒就重发一次；上游回 503（模型太忙）时，同样条件下隔 1 秒再发一次。超时和其他错误不重发 |
 | `Policy` | 请求模型时走哪个策略组，留空按规则自动选 |
+| `EnableStream` | 启用流式输出：默认 `1`（填了 `StreamURL` 后生效），填 `0` 暂停流式并退回本地非流式 |
+| `StreamURL` | 流式服务地址：填自己部署的 Edge Worker 地址（如 `https://xxx.workers.dev`），留空走本地非流式，见[流式输出指南](STREAMING.md) |
+| `StreamToken` | 流式服务令牌：部署 Worker 时设置的访问令牌（可选） |
 | `AccountText` | 设置页里账号名处显示的文字，见下文 |
 | `EnableChat`、`EnableCompose`、`EnableVision`、`EnableAccount` | 接管开关：Siri 对话、写作工具、视觉智能、设置页账号名。默认 `1`（打开），填 `0` 就原样交给千问，见[接管开关](#接管开关) |
 | `LogLevel` | 日志等级，默认 `WARN` |
 
 - **密钥必须是开发者平台的 API 密钥。** Claude、ChatGPT 的网页版订阅登录不能用。
 - 模型名默认值只是参考，请改成你的账号能用的名称。
-- 三家内置预设会在对话请求里默认带思考强度参数（留空即走自动策略，也可在设置面板「模型」页的「思考强度」里按所选模型直接调整）：Grok（走 Responses 接口）的 `grok-4.3` 到 `grok-4.7` 默认 `reasoning: {"effort": "low"}`（默认强度要等十几秒甚至更久）；Gemini 的 `gemini-3` / `gemini-4` 非 `lite` 型号（如 `gemini-4-neon`）默认 `generationConfig.thinkingConfig.thinkingLevel: "LOW"`（默认 `HIGH` / `MEDIUM` 在非流式下易触发 Siri 与视觉智能超时；`flash-lite` 默认 `minimal` 不改）；DeepSeek 默认 `thinking: {"type": "disabled"}`（默认开思考，而带工具的请求要回传全部历史思考内容，否则报 400；关掉和原来的 `deepseek-chat` 一样）。内置 ChatGPT 已直接走 Responses 接口，不再需要 Chat Completions 里的 `reasoning_effort: "none"` 限制。想覆盖更多参数，还可使用自定义服务商的「额外请求体参数」。
+- 四家内置预设会在对话请求里默认带思考强度参数（留空即走自动策略，也可在设置面板「模型」页的「思考强度」里按所选模型直接调整）：Grok（走 Responses 接口）的 `grok-4.3` 到 `grok-4.7` 默认 `reasoning: {"effort": "low"}`（默认强度要等十几秒甚至更久）；Gemini 的 `gemini-3` / `gemini-4` 非 `lite` 型号（如 `gemini-4-neon`）默认 `generationConfig.thinkingConfig.thinkingLevel: "LOW"`（默认 `HIGH` / `MEDIUM` 在非流式下易触发 Siri 与视觉智能超时；`flash-lite` 默认 `minimal` 不改）；DeepSeek 默认 `thinking: {"type": "disabled"}`（默认开思考，而带工具的请求要回传全部历史思考内容，否则报 400；关掉和原来的 `deepseek-chat` 一样）；ChatGPT 的默认型号 `gpt-6-luna` 默认 `reasoning: {"effort": "low"}`（官方默认 `medium` 在非流式下偏慢，要更深的推理就在「思考强度」里选档位），别的型号（如 `gpt-6.2-sol`）不带。想覆盖更多参数，还可使用自定义服务商的「额外请求体参数」。
 - 模块参数里的文本不要出现英文双引号。`& = % +` 等字符可以放心用。（在设置面板里写系统提示词没有这个限制。）
 - 中转地址写到 `/v1` 为止，只写域名时自动补 `/v1`；也可以直接写完整的接口地址。
 - 中转如果是自己搭的、不需要密钥，`RelayKey` 可以留空。
@@ -263,7 +288,7 @@ iOS 的写作工具里的「撰写」也用千问。它和 Siri 发到同一个�
 | 页面 | 内容 |
 | --- | --- |
 | 概览 | 顶部是当前的服务商、模型和状态（密钥、余额、设置页里的账号名、绘图、最近一次测试），可以直接「测试连接」。下面是「数据」（成功率、请求数、余额、平均耗时）、「接管状态」（四类请求现在开没开）、「最近请求」（最近的 8 条：哪个功能、时间、耗时、字数、模型；失败的带原因；原样交给千问的标「放行」） |
-| 模型 | 「对话模型」：服务商（内置的、自己添加的，最后一项「添加服务商」）、模型、密钥；中转还有地址和接口格式；自定义服务商还有名称、接口格式、地址和折叠着的高级选项，见[自定义服务商](#自定义服务商)。点模型旁边的「选择」，会向服务商要模型列表，搜一下点一下就填好。「联网搜索」：服务商或接口格式支持时才出现（Responses、Claude 格式和 DeepSeek），一个开关，见[联网搜索](#联网搜索)。「测试连接」：随便问一句，看回答和耗时，用的是上面还没保存的设置，所以可以先试，试好了再保存。「绘图」：服务商、模型；「画一张试试」直接在面板里看效果（和 Siri 里画图用同样的大小、格式检查） |
+| 模型 | 「对话模型」：服务商（内置的、自己添加的，最后一项「添加服务商」）、模型、密钥；中转还有地址和接口格式；自定义服务商还有名称、接口格式、地址和折叠着的高级选项，见[自定义服务商](#自定义服务商)。点模型旁边的「选择」，会向服务商要模型列表，搜一下点一下就填好。「思考强度」：随所选模型换成对应的档位下拉框（档位来自服务商接口，或内置的官方档位表），查不到的模型是手填框，留空按内置自动策略。「联网搜索」：服务商或接口格式支持时才出现（Responses、Gemini 原生、Claude 格式和 DeepSeek），一个开关，见[联网搜索](#联网搜索)。「测试连接」：随便问一句，看回答和耗时，用的是上面还没保存的设置，所以可以先试，试好了再保存。「绘图」：服务商、模型、思考强度（同样随模型换档位）；「画一张试试」直接在面板里看效果（和 Siri 里画图用同样的大小、格式检查） |
 | 提示词 | 三份：Siri 对话、写作工具、视觉智能。折叠着只显示「内置」还是「自定义」，点开才能看和改。选自定义时先带出内置内容，在上面改；写作工具的输出格式要求会自动附在后面 |
 | 接管 | 视觉智能、写作工具、Siri 对话、设置页账号名各一个开关，写明靠什么认出来、做什么、打开和关闭各会怎样，见[接管开关](#接管开关) |
 | 设置 | 「外观」：主题（高斯模糊 / 简约），下面有「外观：主题」的说明。「通用」：最多等待、回答长度上限、请求策略、账号名格式、日志等级。「维护」：清除统计；恢复为模块参数（自定义服务商保留）。「关于」：版本、运行位置 |
@@ -361,9 +386,9 @@ iOS 的写作工具里的「撰写」也用千问。它和 Siri 发到同一个�
 
 ## 已知限制
 
-- **要等模型写完才会显示。** Surge 的脚本只能一次性返回整个响应，没有逐字出现的效果。写长文请用速度快的模型，并把 `Timeout` 调大。
+- **默认纯本地模式下要等模型写完才会显示。** Surge 等代理工具的脚本只能一次性返回整个响应；如果需要逐字流式出现，可按[流式输出指南](STREAMING.md)部署免费 Edge Worker（Cloudflare Workers / Vercel Edge / 本机 Node）并在设置面板「设置 → 流式输出」里填入地址启用（Quantumult X 暂不支持跨域改写转发，自动保持本地非流式）。写长文且未开流式时请用速度快的模型，并把 `Timeout` 调大。
 - **没有文件、紧急呼叫这些工具，联网搜索要自己打开。** Siri 请求里带的这几个工具声明会被忽略。联网搜索见[联网搜索](#联网搜索)；没打开或接口不支持时，问天气、新闻这类需要实时数据的问题，模型可能会编造答案。
-- **DeepSeek 的联网搜索打开后不画图。** 关闭思考时，接口不让联网工具和画图这类客户端工具一起发（[@TFOjojo](https://github.com/TFOjojo) 用真实密钥试过，回 400）；打开思考可以一起发，但联网会变成耗时更长的「深度思考搜索」，续聊时还要把之前的思考内容传回去，模块没有这样做，细节见[开发说明](DEVELOPMENT.md)。联网搜索本身由 [@find-deer-by-dust](https://github.com/find-deer-by-dust) 用真实密钥试过，正常。Responses 和 Claude 格式的联网搜索由 [@flipped0119](https://github.com/flipped0119) 在自己的中转上试过，正常。来源卡片的 Siri 事件名和字段来自 [@shine1973](https://github.com/shine1973) 的提交，没有对照千问的真实响应。
+- **DeepSeek / Gemini 原生联网搜索与画图不能同请求混发，改由模型首轮双工具自动切换。** DeepSeek 关闭思考时，接口不让联网工具和画图这类客户端工具一起发（[@TFOjojo](https://github.com/TFOjojo) 用真实密钥试过，回 400）；打开思考可以一起发，但联网会变成耗时更长的「深度思考搜索」，续聊时还要把之前的思考内容传回去，模块默认不这样做，细节见[开发说明](DEVELOPMENT.md)。联网搜索本身由 [@find-deer-by-dust](https://github.com/find-deer-by-dust) 用真实密钥试过，正常。Responses 和 Claude 格式的联网搜索由 [@flipped0119](https://github.com/flipped0119) 在自己的中转上试过，正常。来源卡片的 Siri 事件名和字段来自 [@shine1973](https://github.com/shine1973) 的提交，没有对照千问的真实响应。
 - **真机上验证过文字回答**（iOS 27.3 的 Siri 能正常显示，Surge 和 Loon 都试过）。续聊和 Gemini 画图的写法由 [@Rabbit-Spec](https://github.com/Rabbit-Spec) 在 iOS 和 Mac 上测试过。画图和设置页账号名由 [@find-deer-by-dust](https://github.com/find-deer-by-dust) 在 Shadowrocket 上试过，正常。
 - **Quantumult X、Stash 的脚本没有在真机上用过。** Quantumult X 的远程重写导入由 [@macdaox](https://github.com/macdaox) 在真机上试过，正常；配置文件的写法对照各家官方文档，脚本在模拟的运行环境里跑过。没验证的有：Quantumult X 的「原样放行」和存大图、Stash 磁贴点一下跳到面板、Stash 的覆写参数（表单显示，以及脚本的 `argument` 里 `${args.名称|json}` 能不能被代入：官方文档只给了定时脚本的例子）。
 - **Shadowrocket 没有官方的模块文档。** 写法依据官方更新日志（WebView 引擎自 2.2.78 起支持）和 [@lijedi](https://github.com/lijedi) 在真机上跑通的配置。[@find-deer-by-dust](https://github.com/find-deer-by-dust) 在 2.2.93、iOS 27.3 上实测：Siri 对话、写作工具、视觉智能、设置页账号名、画图、自定义提示词都被接管，DeepSeek 的余额和联网搜索正常。画图要脚本提前返回二进制响应，更新日志里这项修复在 2.2.83 测试版，更早的版本可能不对。`Policy` 没验证过：util 把它写成 `X-Surge-Proxy` 请求头，小火箭认不认没查到。

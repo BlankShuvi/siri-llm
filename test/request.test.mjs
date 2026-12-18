@@ -140,10 +140,12 @@ test("GPT：内置官方 OpenAI 走 Responses API，gpt-6-luna 与 gpt-6.2-sol �
 	assert.equal(up.requests[0].url, "/v1/responses");
 	assert.equal(up.requests[0].body.model, "gpt-6-luna");
 	assert.equal("reasoning_effort" in up.requests[0].body, false);
+	assert.deepEqual(up.requests[0].body.reasoning, { effort: "low" });
 	assert.deepEqual(toolNames(up.requests[0].body), ["generate_image", "web_search"]);
 
 	await trigger({ args: { ...args, OpenAIModel: "gpt-6.2-sol" } });
 	assert.equal(up.requests[1].body.model, "gpt-6.2-sol");
+	assert.equal("reasoning" in up.requests[1].body, false, "只有默认的 luna 带预设");
 	assert.deepEqual(toolNames(up.requests[1].body), ["generate_image", "web_search"]);
 });
 

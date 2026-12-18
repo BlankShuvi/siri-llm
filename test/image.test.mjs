@@ -24,6 +24,17 @@ test("buildImageRequest：地址、认证头、请求体（附带各家要求的
 	assert.ok(!("Authorization" in buildImageRequest({ baseURL: "https://a.com/v1", key: "", model: "m", extra: {} }, "p").headers));
 });
 
+test("buildImageRequest：填了完整对话地址时，画图和改图都从接口前缀拼路径", () => {
+	const relay = "https://relay.example.com/api/v1";
+	for (const path of ["/chat/completions", "/responses/", "/messages"]) {
+		assert.equal(buildImageRequest(imageCfg(relay + path), "p").url, `${relay}/images/generations`, path);
+	}
+	const photo = { mime: "image/jpeg", data: "QUJD" };
+	for (const root of ["https://api.openai.com/v1", "https://api.x.ai/v1"]) {
+		assert.equal(buildImageRequest(imageCfg(`${root}/chat/completions`), "p", [photo]).url, `${root}/images/edits`);
+	}
+});
+
 test("buildImageRequest：Google 的地址走 Gemini 原生的 :generateContent，密钥放 x-goog-api-key，只要图片", () => {
 	const req = buildImageRequest(geminiCfg(), "a baby penguin");
 	assert.equal(req.url, `${GOOGLE}/v1beta/models/gemini-nano-banana-3:generateContent`);

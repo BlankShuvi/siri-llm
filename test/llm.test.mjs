@@ -59,7 +59,7 @@ test("buildRequest（OpenAI / Responses / Gemini 格式）：有图片、回答�
 		assert.deepEqual(body.input[1].content, [{ type: "output_text", text: "画好了" }], cfg.provider);
 	}
 	assert.deepEqual(bodyOf(grok).reasoning, { effort: "low" });
-	assert.equal("reasoning" in bodyOf(openai), false);
+	assert.deepEqual(bodyOf(openai).reasoning, { effort: "low" });
 
 	const gemReq = buildRequest(gemini, "系统", messages);
 	assert.equal(gemReq.url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent");

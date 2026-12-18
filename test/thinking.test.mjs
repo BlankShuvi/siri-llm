@@ -15,8 +15,11 @@ test("THINKING_CATALOG：所有正则合法，按模型名返回官方依据对�
 		["gemini-3.8-flash", "chat", ["low", "medium", "high"]],
 		["gemini-3.6-flash", "chat", ["minimal", "low", "medium", "high"]],
 		["gemini-3.1-pro-preview", "chat", ["low", "medium", "high"]],
-		["gemini-nano-banana-3", "image", ["minimal", "low", "medium", "high"]],
+		["gemini-3-pro-preview", "chat", ["low", "high"]],
+		["gemini-4-carbon", "chat", ["low", "medium", "high"]],
+		["gemini-nano-banana-3", "image", ["minimal", "medium", "high"]],
 		["gemini-3.1-flash-image-preview", "image", ["minimal", "high"]],
+		["gemini-3.1-flash-lite-image", "image", ["minimal", "high"]],
 		["gpt-6-luna", "chat", ["none", "minimal", "low", "medium", "high", "xhigh", "max"]],
 		["openai/gpt-6.2-sol", "chat", ["low", "medium", "high", "xhigh", "max"]],
 		["gpt-5.4-pro", "chat", ["medium", "high", "xhigh"]],
@@ -26,7 +29,7 @@ test("THINKING_CATALOG：所有正则合法，按模型名返回官方依据对�
 		["o4-mini", "chat", ["low", "medium", "high"]],
 		["grok-4.7", "chat", ["low", "medium", "high", "xhigh"]],
 		["grok-4.5", "chat", ["low", "medium", "high"]],
-		["grok-4.3", "chat", ["none", "low", "medium", "high"]],
+		["grok-4.3", "chat", ["none", "low", "medium"]],
 		["claude-opus-5-5", "chat", ["low", "medium", "high", "xhigh", "max"]],
 		["claude-sonnet-5-5", "chat", ["between_tools", "low", "medium", "high", "xhigh", "max"]],
 		["claude-opus-4-6", "chat", ["off", "low", "medium", "high", "max"]],
@@ -35,6 +38,8 @@ test("THINKING_CATALOG：所有正则合法，按模型名返回官方依据对�
 	for (const [model, scope, expected] of cases) assert.deepEqual(findThinkingEntry(model, scope)?.levels, expected, `${model} (${scope})`);
 
 	assert.equal(findThinkingEntry("gemini-3-pro-image-preview", "image")?.fixed, "high");
+	assert.equal(findThinkingEntry("gemini-3-flash-preview", "chat")?.default, "high");
+	assert.equal(findThinkingEntry("gpt-6-luna", "chat")?.preset, "low");
 	assert.equal(findThinkingEntry("gpt-image-2.6-flare", "image")?.unsupported, true);
 	assert.equal(findThinkingEntry("grok-imagine-image-2.0", "image")?.unsupported, true);
 	assert.equal(findThinkingEntry("my-unknown-model", "chat"), null, "未知模型不命中表，留给前端手填");
@@ -82,6 +87,8 @@ test("buildChatThinkingBody / resolveConfig：各协议正确映射思考强度�
 
 	const grokCfg = resolveConfig({ Provider: "grok", GrokKey: "xai-1", GrokModel: "grok-4.7", ThinkingLevel: "xhigh" });
 	assert.deepEqual(JSON.parse(buildRequest(grokCfg, "sys", [{ role: "user", parts: [{ type: "text", text: "hi" }] }]).body).reasoning, { effort: "xhigh" });
+	const gptCfg = resolveConfig({ Provider: "openai", OpenAIKey: "sk-o", ThinkingLevel: "high" });
+	assert.deepEqual(JSON.parse(buildRequest(gptCfg, "sys", [{ role: "user", parts: [{ type: "text", text: "hi" }] }]).body).reasoning, { effort: "high" }, "思考强度盖过 luna 的默认");
 
 	const claudeCfg = resolveConfig({ Provider: "claude", ClaudeKey: "sk-ant-1", ClaudeModel: "claude-sonnet-5-5", ThinkingLevel: "between_tools" });
 	assert.deepEqual(JSON.parse(buildRequest(claudeCfg, "sys", [{ role: "user", parts: [{ type: "text", text: "hi" }] }]).body).thinking, { type: "between_tools" });

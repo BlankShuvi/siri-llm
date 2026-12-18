@@ -66,6 +66,8 @@ export const PROVIDERS = {
 		baseURL: "https://api.openai.com/v1",
 		model: "gpt-6-luna",
 		vision: true,
+		// 官方默认 medium 在非流式下偏慢，降到 low；要更深的推理在「思考强度」里选档位
+		body: model => (/^gpt-6-luna$/i.test(model) ? { reasoning: { effort: "low" } } : {}),
 		site: "https://chatgpt.com",
 		// gpt-image 系列默认返回很大的 PNG，改成 JPEG 才放得进 Surge 的本地存储
 		image: { model: "gpt-image-2.6-flare", body: model => (model.startsWith("gpt-image") ? { output_format: "jpeg" } : {}) },

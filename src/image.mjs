@@ -2,7 +2,7 @@ import { secondsLeft } from "./budget.mjs";
 import { base64ToBytes, bytesToBase64, describeImage, randomHex } from "./bytes.mjs";
 import { IMAGE_HOST, IMAGE_PATH, USER_AGENT } from "./constants.mjs";
 import { headerOf } from "./headers.mjs";
-import { UpstreamError, endpoint, errorMessage, failureText, fetchWithRetry, mergeHeaders, notJsonError } from "./llm.mjs";
+import { UpstreamError, apiRoot, endpoint, errorMessage, failureText, fetchWithRetry, mergeHeaders, notJsonError } from "./llm.mjs";
 import { CHUNK_CHARS, MAX_CHUNKS, loadImage, saveImage } from "./state.mjs";
 import { GEMINI_ROOT, isGeminiURL, isOpenAIURL, isXAIURL } from "./urls.mjs";
 
@@ -75,11 +75,12 @@ export function buildImageRequest(image, prompt, images = []) {
 			body: JSON.stringify({ contents: [{ role: "user", parts }], generationConfig: { responseModalities: ["IMAGE"], ...image.extra } }),
 		};
 	}
+	const root = apiRoot(image.baseURL);
 	const auth = mergeHeaders({ ...headers, ...(image.key && { Authorization: `Bearer ${image.key}` }) }, image.headers);
 	if (images.length > 0) {
 		if (isOpenAIURL(image.baseURL)) {
 			return {
-				url: endpoint(image.baseURL, "/images/edits"),
+				url: endpoint(root, "/images/edits"),
 				headers: auth,
 				body: JSON.stringify({ model: image.model, prompt, images: images.map(img => ({ image_url: dataUrl(img) })), ...image.extra }),
 			};
@@ -87,7 +88,7 @@ export function buildImageRequest(image, prompt, images = []) {
 		if (isXAIURL(image.baseURL)) {
 			const ref = images.length === 1 ? { image: { url: dataUrl(images[0]), type: "image_url" } } : { images: images.map(img => ({ url: dataUrl(img), type: "image_url" })) };
 			return {
-				url: endpoint(image.baseURL, "/images/edits"),
+				url: endpoint(root, "/images/edits"),
 				headers: auth,
 				body: JSON.stringify({ model: image.model, prompt, ...ref, ...image.extra }),
 			};
@@ -95,7 +96,7 @@ export function buildImageRequest(image, prompt, images = []) {
 		throw new UpstreamError("当前绘图服务商不支持改图（目前支持 Gemini、ChatGPT 和 Grok）。");
 	}
 	return {
-		url: endpoint(image.baseURL, "/images/generations"),
+		url: endpoint(root, "/images/generations"),
 		headers: auth,
 		body: JSON.stringify({ model: image.model, prompt, ...image.extra }),
 	};
