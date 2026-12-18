@@ -10,7 +10,7 @@ const DEFAULT_COMPAT_DATE = "2025-10-01";
 const MIN_WORKER_BYTES = 1024;
 const MAX_WORKER_BYTES = 512 * 1024;
 const MIN_STEP_SECONDS = 3;
-const AUTH_HINT = "CF 令牌无效或权限不足，请用 Edit Cloudflare Workers 模板创建。";
+const TEMPLATE_HINT = "Edit Cloudflare Workers";
 
 /** 默认的 Cloudflare Worker 单文件下载地址（构建时可随 SCRIPT_BASE 自动指向自己的 fork） */
 const DEFAULT_WORKER_URL =
@@ -28,6 +28,34 @@ function cfErrorMessage(status, body) {
 		if (first?.message) return `${first.message}${first.code ? ` (${first.code})` : ""}`;
 	} catch {}
 	return `HTTP ${status}`;
+}
+
+/** 识别 Cloudflare 401/403 原因：IP 过滤拦截、令牌过期/未生效、或未选 Edit Cloudflare Workers 模板导致权限不足 */
+function cfAuthError(res) {
+	const errs = Array.isArray(res.json?.errors) ? res.json.errors : [];
+	const raw = errs.map(e => `${e?.message ?? ""} ${e?.code ?? ""}`).join(" ") || res.text;
+	const detail = cfErrorMessage(res.status, res.text);
+	if (/from location|client ip|ip\s*(?:address|filter|restrict|not allowed|blocked)/i.test(raw)) {
+		const ip = /location:\s*([0-9a-f.:]+)/i.exec(raw)?.[1] ?? "";
+		return { specific: true, error: `CF 令牌被 IP 过滤拦截${ip ? `（出口 ${ip}）` : ""}，请关闭 Client IP Filtering 或放行当前代理/IPv6 地址。` };
+	}
+	if (/not[_ ]?before|not yet valid/i.test(raw)) return { specific: true, error: `CF 令牌未到生效时间（${detail}），请修改 TTL 或重新创建。` };
+	if (/expir|revoked|disabled|inactive/i.test(raw)) return { specific: true, error: `CF 令牌已过期或已停用（${detail}），请重新创建（选 ${TEMPLATE_HINT}）。` };
+	if (res.status === 403) return { specific: false, error: `CF 令牌权限不足或被 IP 过滤拦截（${detail}），请选 ${TEMPLATE_HINT} 模板（All accounts）并检查 IP 过滤。` };
+	return { specific: false, error: `CF 令牌无效或已过期（${detail}），请检查 TTL 过期时间与 IP 过滤，并确认选 ${TEMPLATE_HINT} 模板。` };
+}
+
+/** 检查 /user/tokens/verify 返回的令牌状态与生效/过期时间 */
+function verifyTokenProblem(result) {
+	if (!result || typeof result !== "object") return "";
+	if (result.status === "expired") return `CF 令牌已过期，请取消 TTL 过期时间或重新创建（选 ${TEMPLATE_HINT}）。`;
+	if (result.status === "disabled") return `CF 令牌已停用，请重新创建（选 ${TEMPLATE_HINT}）。`;
+	const now = Date.now();
+	const expires = result.expires_on ? Date.parse(result.expires_on) : Number.NaN;
+	if (Number.isFinite(expires) && expires <= now) return `CF 令牌已过期（${result.expires_on}），请重新创建（选 ${TEMPLATE_HINT}）。`;
+	const notBefore = result.not_before ? Date.parse(result.not_before) : Number.NaN;
+	if (Number.isFinite(notBefore) && notBefore > now) return `CF 令牌未到生效时间（${result.not_before}），请修改 TTL 或重新创建。`;
+	return "";
 }
 
 /** 构造 Cloudflare Workers REST API 所需的纯文本 multipart/form-data 请求体 */
@@ -91,11 +119,21 @@ export async function deployCloudflareWorker({ cfToken, accountId = "", scriptNa
 	};
 
 	try {
+		// 0. 预检令牌状态（识别已过期、未到生效时间、IP 过滤拦截；404 或手动填 Account ID 的账号令牌则继续走账号接口）
+		const verify = await requestCF("/user/tokens/verify");
+		if (isOk(verify) && verify.json?.result) {
+			const problem = verifyTokenProblem(verify.json.result);
+			if (problem) return fail(problem);
+		} else if (isAuthErr(verify)) {
+			const authErr = cfAuthError(verify);
+			if (!manualAccount || authErr.specific) return fail(authErr.error);
+		}
+
 		// 1. 解析 Account ID
 		let resolvedAccount = manualAccount;
 		if (!resolvedAccount) {
 			const acc = await requestCF("/accounts?per_page=10");
-			if (isAuthErr(acc)) return fail(AUTH_HINT);
+			if (isAuthErr(acc)) return fail(cfAuthError(acc).error);
 			if (!isOk(acc) || !acc.json?.success) return fail(`查账号失败：${cfErrorMessage(acc.status, acc.text)}`);
 			resolvedAccount = acc.json.result?.[0]?.id ?? "";
 			if (!resolvedAccount) return fail("未查到账号，请手动填 Account ID。");
@@ -109,10 +147,11 @@ export async function deployCloudflareWorker({ cfToken, accountId = "", scriptNa
 			subdomain = sub.json.result.subdomain;
 		} else if (sub.status === 404 || (isOk(sub) && !sub.json?.result?.subdomain)) {
 			const created = await requestCF(subPath, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ subdomain: `siri-llm-${randomHex(8)}` }) });
+			if (isAuthErr(created)) return fail(cfAuthError(created).error);
 			if (!isOk(created) || !created.json?.result?.subdomain) return fail(`开通子域失败（${cfErrorMessage(created.status, created.text)}），请先在 CF 控制台开通 workers.dev。`);
 			subdomain = created.json.result.subdomain;
 		} else {
-			return fail(isAuthErr(sub) ? AUTH_HINT : `查子域失败：${cfErrorMessage(sub.status, sub.text)}`);
+			return fail(isAuthErr(sub) ? cfAuthError(sub).error : `查子域失败：${cfErrorMessage(sub.status, sub.text)}`);
 		}
 
 		// 3. 下载最新构建好的单文件 Cloudflare Worker
@@ -152,10 +191,12 @@ export async function deployCloudflareWorker({ cfToken, accountId = "", scriptNa
 			storage = "memory";
 			up = await upload(false, false);
 		}
+		if (isAuthErr(up)) return fail(cfAuthError(up).error);
 		if (!isOk(up) || !up.json?.success) return fail(`上传失败：${cfErrorMessage(up.status, up.text)}`);
 
 		// 5. 启用 workers.dev 公网路由
 		const enabled = await requestCF(`${scriptPath}/subdomain`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled: true, previews_enabled: false }) });
+		if (isAuthErr(enabled)) return fail(cfAuthError(enabled).error);
 		if (!isOk(enabled) || !enabled.json?.success) return fail(`启用域名失败：${cfErrorMessage(enabled.status, enabled.text)}`);
 
 		return { ok: true, url: `https://${name}.${subdomain}.workers.dev`, streamToken: finalStreamToken, accountId: resolvedAccount, subdomain, scriptName: name, storage };

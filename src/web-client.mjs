@@ -1266,7 +1266,11 @@ export function client(boot) {
 				if (ui.sheet !== sheet) return;
 				sheet.busy = false;
 				runBtn.disabled = false;
-				if (!result.ok) return statusBox.replaceChildren(h("p", { class: "sheet-note bad" }, result.error));
+				if (!result.ok) {
+					ui.streamResult = { ok: false, ms: result.ms, error: result.error };
+					renderOne("stream");
+					return statusBox.replaceChildren(h("div", { class: "list boxed" }, resultRow({ ok: false, meta: "部署失败", body: result.error })));
+				}
 				tokenInput.value = "";
 				view = result.view;
 				delete draft.StreamURL;
@@ -1280,12 +1284,12 @@ export function client(boot) {
 			},
 		});
 		body.append(
-			h("p", { class: "group-title" }, "1. 获取 CF 令牌"),
+			h("p", { class: "group-title" }, "1. 创建 CF 令牌（选 Edit Cloudflare Workers）"),
 			h(
 				"div",
 				{ class: "list boxed" },
 				row(
-					grow(h("p", { class: "l1" }, "打开 Cloudflare 令牌页"), h("p", { class: "l2" }, "Create Token -> Edit Cloudflare Workers 模板创建并复制")),
+					grow(h("p", { class: "l1" }, "打开 Cloudflare 令牌页"), h("p", { class: "l2" }, "Policies 选 Edit Cloudflare Workers；Account 选 All accounts；勿设 IP 过滤，TTL 留空防过期")),
 					h("a", { class: "link", href: "https://dash.cloudflare.com/profile/api-tokens", target: "_blank", rel: "noopener noreferrer" }, "去打开"),
 				),
 			),
