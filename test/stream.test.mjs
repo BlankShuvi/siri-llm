@@ -470,10 +470,24 @@ test("一键部署到 Cloudflare：自动查账号、开通子域、上传 Worke
 	assert.equal(saved.EnableStream, "1");
 	assert.equal(saved.StreamURL, "https://siri-llm-stream.my-demo.workers.dev");
 	assert.match(saved.StreamToken, /^[0-9a-f]{32}$/);
-	assert.ok(!JSON.stringify(saved).includes("cf-live-secret-token-abcdef"), "CF 令牌绝不落盘");
-	assert.ok(!panel.dump().includes("cf-live-secret-token-abcdef"), "CF 令牌绝不留在页面");
+	assert.ok(!JSON.stringify(saved).includes("cf-live-secret-token-abcdef"), "CF 令牌不写进对话设置表");
+	assert.ok(!panel.dump().includes("cf-live-secret-token-abcdef"), "CF 令牌绝不以明文留在页面");
 	assert.ok(!panel.dump().includes(saved.StreamToken), "生成的流式访问令牌不以明文显示在页面");
 	assert.equal(seenMetadata.at(-1).migrations, undefined, "重复部署自动去掉已执行的 migrations 重试成功");
+
+	// 4) 再次打开一键部署：CF 令牌已本地保存并按遮罩显示，留空即可直接更新，也可一键清除
+	panel.button("一键部署到 Cloudflare").click();
+	const inputs2 = panel.sheet().findAll(el => el.tagName === "INPUT");
+	assert.equal(inputs2[0].attrs.placeholder, "已填写 cf-l…cdef");
+	assert.ok(!panel.dump().includes("cf-live-secret-token-abcdef"), "再次打开仍不泄露明文");
+	panel.button("开始部署并启用").click();
+	await panel.settle();
+	assert.equal(panel.sheet(), null, "留空沿用本地已保存 CF 令牌一键更新成功");
+
+	panel.button("一键部署到 Cloudflare").click();
+	panel.button("清除 CF 令牌").click();
+	await panel.settle();
+	assert.equal(panel.sheet().findAll(el => el.tagName === "INPUT")[0].attrs.placeholder, "粘贴 Cloudflare API 令牌");
 });
 
 test("端到端流式：Gemini 原生流式、toolsExclusive 路由联网切换、视觉联网与连续改图（image_ref）", async t => {

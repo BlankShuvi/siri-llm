@@ -1,7 +1,7 @@
 import { describeAccount } from "./account.mjs";
 import { cachedBalance, getBalance, supportsBalance } from "./balance.mjs";
 import { bytesToBase64 } from "./bytes.mjs";
-import { deployCloudflareWorker } from "./cf-deploy.mjs";
+import { deployCloudflareWorker, readCfToken, saveCfToken } from "./cf-deploy.mjs";
 import { DEFAULT_COMPOSE_PROMPT } from "./compose.mjs";
 import { DEFAULT_ACCOUNT_TEXT, TIMEOUT, defaultSystemPrompt, maskKey, resolveConfig, resolveImageConfig, resolveStreamConfig } from "./config.mjs";
 import { STREAM_PROTOCOL_VERSION, USER_AGENT } from "./constants.mjs";
@@ -122,6 +122,8 @@ export function buildView() {
 	for (const item of features) values[item.arg] = item.enabled ? "1" : "0";
 	values.WebSearch = args.WebSearch === "1" ? "1" : "0";
 	values.EnableStream = args.EnableStream === "0" ? "0" : "1";
+	const cfKey = readCfToken();
+	secrets.CloudflareToken = cfKey ? { hint: cfKey.length > 12 ? maskKey(cfKey) : "" } : null;
 	// 自定义服务商：编号清单和每一份的设置；密钥和上面一样，只给「有没有填」和遮住的样子
 	const customIds = parseIds(args.CustomIds);
 	values.CustomIds = customIds.join(",");
@@ -356,11 +358,16 @@ async function streamTest({ values }) {
  * @param {{cfToken?:string,accountId?:string,scriptName?:string,values?:object}} body 参数
  * @returns {Promise<object>} 部署结果（成功时含刷新后的 view，不含任何令牌明文）
  */
-async function streamDeploy({ cfToken, accountId, scriptName, values }) {
+async function streamDeploy({ cfToken, accountId, scriptName, clearToken, values }) {
+	if (clearToken) {
+		saveCfToken("");
+		return { ok: true, view: buildView() };
+	}
 	const args = draftArgs(values);
+	const resolvedToken = String(cfToken ?? "").trim() || readCfToken();
 	const started = Date.now();
 	const deployed = await deployCloudflareWorker({
-		cfToken,
+		cfToken: resolvedToken,
 		accountId,
 		scriptName,
 		streamToken: (args.StreamToken ?? "").replace(/^Bearer\s+/i, ""),
@@ -369,6 +376,7 @@ async function streamDeploy({ cfToken, accountId, scriptName, values }) {
 	});
 	if (!deployed.ok) return { ok: false, ms: Date.now() - started, error: deployed.error };
 
+	saveCfToken(resolvedToken);
 	saveSettings({ set: { EnableStream: "1", StreamURL: deployed.url, StreamToken: deployed.streamToken } });
 	const probe = await probeStreamHealth({ url: deployed.url, token: deployed.streamToken, policy: args.Policy, timeout: 6 });
 	const notes = [];
