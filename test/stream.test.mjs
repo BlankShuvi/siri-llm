@@ -116,6 +116,7 @@ test("端到端流式对话 + 加密多轮追问 + 思考过滤 + 联网引用�
 		RelayKey: "sk-llm-key",
 		StreamURL: worker.url,
 		StreamToken: "stream-secret-token-1234",
+		EnableStream: "1",
 		LogLevel: "ALL",
 	});
 
@@ -187,7 +188,7 @@ test("端到端流式写作工具与视觉智能", async t => {
 	});
 
 	const surge = createSurge();
-	const argument = argString({ Provider: "relay", RelayURL: `${llm.url}/v1`, RelayModel: "m", RelayKey: "k", StreamURL: worker.url });
+	const argument = argString({ Provider: "relay", RelayURL: `${llm.url}/v1`, RelayModel: "m", RelayKey: "k", StreamURL: worker.url, EnableStream: "1" });
 
 	// 写作工具
 	const fCompose = await runBundle(surge, "SiriLLM.request.js", { argument, body: composeBody([{ type: "text", text: "写一封回复" }]), headers: { "User-Agent": "WritingTools/1.0" } });
@@ -227,7 +228,7 @@ test("端到端流式画图：先吐进度事件，再经图片脚本透明转�
 	});
 
 	const surge = createSurge();
-	const argument = argString({ Provider: "relay", RelayURL: `${llm.url}/v1`, RelayModel: "m", RelayKey: "k", ImageProvider: "relay", ImageModel: "img", StreamURL: worker.url, StreamToken: "img-tok" });
+	const argument = argString({ Provider: "relay", RelayURL: `${llm.url}/v1`, RelayModel: "m", RelayKey: "k", ImageProvider: "relay", ImageModel: "img", StreamURL: worker.url, StreamToken: "img-tok", EnableStream: "1" });
 	const forward = await runBundle(surge, "SiriLLM.request.js", { argument, body: siriBody([{ type: "text", text: "画一只小狐狸" }]) });
 	const res = await proxyForward(forward);
 	const frames = parseFrames(res.text);
@@ -270,22 +271,24 @@ test("工具被拒降级、令牌校验、EnableStream=0 与 Quantumult X 自动
 
 	// 工具被拒自动降级并流式返回
 	const surge = createSurge();
-	const arg = argString({ Provider: "relay", RelayURL: `${llm.url}/v1`, RelayModel: "m", RelayKey: "k", ImageProvider: "relay", ImageModel: "img", StreamURL: worker.url, StreamToken: "right-token" });
+	const arg = argString({ Provider: "relay", RelayURL: `${llm.url}/v1`, RelayModel: "m", RelayKey: "k", ImageProvider: "relay", ImageModel: "img", StreamURL: worker.url, StreamToken: "right-token", EnableStream: "1" });
 	const fwd = await runBundle(surge, "SiriLLM.request.js", { argument: arg, body: siriBody([{ type: "text", text: "你好" }]) });
 	const res = await proxyForward(fwd);
 	assert.equal(joinDeltas(parseFrames(res.text)).json.content, "降级后成功");
 	assert.equal(attempts, 2);
 
-	// EnableStream=0 与 Quantumult X 均自动走本地非流式
+	// EnableStream 默认关闭（省略或 0）与 Quantumult X 均自动走本地非流式
 	const nonStreamLLM = await startUpstream((_, r) => {
 		r.writeHead(200, { "Content-Type": "application/json" });
 		r.end(JSON.stringify({ choices: [{ message: { content: "本地回答" } }] }));
 	});
 	t.after(() => nonStreamLLM.close());
 
-	const pausedArg = argString({ Provider: "relay", RelayURL: `${nonStreamLLM.url}/v1`, RelayModel: "m", RelayKey: "k", StreamURL: worker.url, EnableStream: "0" });
-	const pausedOut = await runBundle(surge, "SiriLLM.request.js", { argument: pausedArg, body: siriBody([{ type: "text", text: "你好" }]) });
-	assert.equal(joinDeltas(parseFrames(pausedOut.response.body)).json.content, "本地回答");
+	for (const extra of [{}, { EnableStream: "0" }]) {
+		const pausedArg = argString({ Provider: "relay", RelayURL: `${nonStreamLLM.url}/v1`, RelayModel: "m", RelayKey: "k", StreamURL: worker.url, ...extra });
+		const pausedOut = await runBundle(surge, "SiriLLM.request.js", { argument: pausedArg, body: siriBody([{ type: "text", text: "你好" }]) });
+		assert.equal(joinDeltas(parseFrames(pausedOut.response.body)).json.content, "本地回答");
+	}
 
 	const qx = createQuantumultX();
 	qx.store.set("SiriLLMSettings", JSON.stringify({ Provider: "relay", RelayURL: `${nonStreamLLM.url}/v1`, RelayModel: "m", RelayKey: "k", StreamURL: worker.url, EnableStream: "1" }));
@@ -293,7 +296,7 @@ test("工具被拒降级、令牌校验、EnableStream=0 与 Quantumult X 自动
 	assert.equal(joinDeltas(parseFrames(qxOut.body)).json.content, "本地回答");
 });
 
-test("设置面板「流式输出」卡片：测试流式（含受限地区提醒）、令牌遮蔽不泄露、开关保存", async t => {
+test("设置面板「流式输出」卡片：默认关闭、保存后自动测试（通过才自动开，失败由用户自选）、令牌遮蔽不泄露", async t => {
 	const mockHealth = await startUpstream((req, res) => {
 		if (req.headers.authorization !== "Bearer secret-stream-tok-9999") {
 			res.writeHead(401, { "Content-Type": "application/json" });
@@ -306,21 +309,39 @@ test("设置面板「流式输出」卡片：测试流式（含受限地区提�
 
 	const panel = await openPanel({ args: { Provider: "grok", GrokKey: "xai-abcdefghijkl" } });
 	panel.go("设置");
+	// 1) 默认关闭，未填地址点开关不会打开
+	assert.equal(panel.switchOf("启用流式输出").getAttribute("aria-checked"), "false");
+	panel.switchOf("启用流式输出").click();
+	assert.equal(panel.switchOf("启用流式输出").getAttribute("aria-checked"), "false");
+
+	// 2) 手动填地址但令牌错误 -> 保存后自动测试失败，不自动打开开关
 	panel.type(panel.input("流式输出", "服务地址"), mockHealth.url);
-	panel.type(panel.input("流式输出", "访问令牌"), "secret-stream-tok-9999");
-	panel.button("测试流式").click();
+	panel.type(panel.input("流式输出", "访问令牌"), "wrong-token");
+	panel.button("保存").click();
 	await panel.settle();
+	assert.equal(readSettings().EnableStream, undefined, "测试未通过不应自动开启");
+	assert.equal(panel.switchOf("启用流式输出").getAttribute("aria-checked"), "false");
+	assert.match(panel.section("流式输出").querySelector(".result").textContent, /流式令牌不对.*未自动开启/s);
+
+	// 3) 修正令牌后保存 -> 自动测试通过并自动打开开关（保留受限地区提醒且遮罩不泄露明文）
+	panel.type(panel.input("流式输出", "访问令牌"), "secret-stream-tok-9999");
+	panel.button("保存").click();
+	await panel.settle();
+	assert.equal(readSettings().EnableStream, "1");
+	assert.equal(panel.switchOf("启用流式输出").getAttribute("aria-checked"), "true");
 	const result = panel.section("流式输出").querySelector(".result");
 	assert.ok(result.hasClass("good"));
 	assert.match(result.querySelector(".meta").textContent, /连通.*节点 HKG.*存储 durable-object/);
 	assert.match(result.querySelector(".reply").textContent, /受限地区节点（HKG）/);
-
-	panel.button("保存").click();
-	await panel.settle();
 	assert.equal(panel.input("流式输出", "访问令牌").attrs.placeholder, "已填写 secr…9999");
 	assert.ok(!panel.dump().includes("secret-stream-tok-9999"), "页面不泄露流式令牌明文");
 
-	// TLS 握手失败（如新开通 workers.dev 证书签发中或未走代理）给出明确中文排查提示
+	// 4) 用户主动关闭后，可即使在测试失败时仍手动选择开启；TLS 握手失败给出明确中文排查提示
+	panel.switchOf("启用流式输出").click();
+	panel.button("保存").click();
+	await panel.settle();
+	assert.equal(readSettings().EnableStream, "0");
+
 	const prevFetch = globalSurge.globals.$httpClient.get;
 	globalSurge.globals.$httpClient.get = (req, cb) => cb("Error Domain=LNGCDAsyncSocketTLSError Code=167773200 reasonText:ssl/tls alert handshake failure");
 	t.after(() => {
@@ -329,6 +350,10 @@ test("设置面板「流式输出」卡片：测试流式（含受限地区提�
 	panel.button("测试流式").click();
 	await panel.settle();
 	assert.match(panel.section("流式输出").querySelector(".result").textContent, /TLS 握手失败.*workers\.dev/);
+	panel.switchOf("启用流式输出").click();
+	panel.button("保存").click();
+	await panel.settle();
+	assert.equal(readSettings().EnableStream, "1", "用户手动选择打开时应尊重用户选择");
 });
 
 test("一键部署到 Cloudflare：自动查账号、开通子域、上传 Worker（含重试更新）并回填保存，不泄露 CF 令牌", async t => {
@@ -336,12 +361,17 @@ test("一键部署到 Cloudflare：自动查账号、开通子域、上传 Worke
 	let hasSubdomain = false;
 	let uploadCount = 0;
 	let seenMetadata = [];
+	let healthOk = false;
 	const cf = await startStreamLLM(async (req, res, body) => {
 		if (req.url === "/worker.js") {
 			res.writeHead(200, { "Content-Type": "application/javascript" });
 			return res.end(fakeWorkerCode);
 		}
 		if (req.url === "/health") {
+			if (!healthOk) {
+				res.writeHead(502, { "Content-Type": "text/plain" });
+				return res.end("Bad Gateway");
+			}
 			res.writeHead(200, { "Content-Type": "application/json" });
 			return res.end(JSON.stringify({ ok: true, v: 1, region: "NRT", storage: "durable-object" }));
 		}
@@ -454,35 +484,41 @@ test("一键部署到 Cloudflare：自动查账号、开通子域、上传 Worke
 	const inputs = panel.sheet().findAll(el => el.tagName === "INPUT");
 	// 失败场景：IP 过滤拦截在弹层与设置卡片均给出清晰报错
 	panel.type(inputs[0], "cf-ip-blocked-token-1234");
-	panel.button("开始部署并启用").click();
+	panel.button("开始部署并测试").click();
 	await panel.settle();
 	assert.ok(panel.sheet(), "失败时保留弹层让用户查看报错");
 	assert.match(panel.sheet().querySelector(".result").textContent, /IP 过滤拦截.*203\.0\.113\.5/);
 	assert.match(panel.section("流式输出").querySelector(".result").textContent, /IP 过滤拦截/);
-	// 换成有效令牌重试成功
+	// 换成有效令牌但首次健康测试未通过：保存地址与令牌，但不自动开启开关，由用户决定
 	panel.type(inputs[0], "cf-live-secret-token-abcdef");
-	panel.button("开始部署并启用").click();
+	panel.button("开始部署并测试").click();
 	await panel.settle();
 
-	assert.equal(panel.sheet(), null, "部署成功后自动关闭弹层");
-	assert.equal(panel.toast().textContent, "流式服务已部署并启用");
-	const saved = readSettings();
-	assert.equal(saved.EnableStream, "1");
-	assert.equal(saved.StreamURL, "https://siri-llm-stream.my-demo.workers.dev");
-	assert.match(saved.StreamToken, /^[0-9a-f]{32}$/);
-	assert.ok(!JSON.stringify(saved).includes("cf-live-secret-token-abcdef"), "CF 令牌不写进对话设置表");
+	assert.equal(panel.sheet(), null, "部署成功后关闭弹层");
+	assert.equal(panel.toast().textContent, "已部署，测试未通过（未开启）");
+	const savedPending = readSettings();
+	assert.equal(savedPending.EnableStream, undefined, "测试未通过时不应自动开启 EnableStream");
+	assert.equal(panel.switchOf("启用流式输出").getAttribute("aria-checked"), "false");
+	assert.equal(savedPending.StreamURL, "https://siri-llm-stream.my-demo.workers.dev");
+	assert.match(savedPending.StreamToken, /^[0-9a-f]{32}$/);
+	assert.match(panel.section("流式输出").querySelector(".result").textContent, /未自动开启.*HTTP 502/s);
+	assert.ok(!JSON.stringify(savedPending).includes("cf-live-secret-token-abcdef"), "CF 令牌不写进对话设置表");
 	assert.ok(!panel.dump().includes("cf-live-secret-token-abcdef"), "CF 令牌绝不以明文留在页面");
-	assert.ok(!panel.dump().includes(saved.StreamToken), "生成的流式访问令牌不以明文显示在页面");
+	assert.ok(!panel.dump().includes(savedPending.StreamToken), "生成的流式访问令牌不以明文显示在页面");
 	assert.equal(seenMetadata.at(-1).migrations, undefined, "重复部署自动去掉已执行的 migrations 重试成功");
 
-	// 4) 再次打开一键部署：CF 令牌已本地保存并按遮罩显示，留空即可直接更新，也可一键清除
+	// 4) 再次打开一键部署（此时健康测试通过）：CF 令牌已本地保存并按遮罩显示，留空一键更新并自动开启开关，也可一键清除
+	healthOk = true;
 	panel.button("一键部署到 Cloudflare").click();
 	const inputs2 = panel.sheet().findAll(el => el.tagName === "INPUT");
 	assert.equal(inputs2[0].attrs.placeholder, "已填写 cf-l…cdef");
 	assert.ok(!panel.dump().includes("cf-live-secret-token-abcdef"), "再次打开仍不泄露明文");
-	panel.button("开始部署并启用").click();
+	panel.button("开始部署并测试").click();
 	await panel.settle();
-	assert.equal(panel.sheet(), null, "留空沿用本地已保存 CF 令牌一键更新成功");
+	assert.equal(panel.sheet(), null, "留空沿用本地已保存 CF 令牌一键更新并通过测试");
+	assert.equal(panel.toast().textContent, "已部署并通过测试，已自动开启");
+	assert.equal(readSettings().EnableStream, "1", "测试通过后自动打开开关");
+	assert.equal(panel.switchOf("启用流式输出").getAttribute("aria-checked"), "true");
 
 	panel.button("一键部署到 Cloudflare").click();
 	panel.button("清除 CF 令牌").click();
@@ -542,7 +578,7 @@ test("端到端流式：Gemini 原生流式、toolsExclusive 路由联网切换�
 	const surge = createSurge();
 
 	// 1) Gemini 原生 + WebSearch=1 + ImageProvider=gemini（toolsExclusive）：首轮路由 search_web -> 二轮 google_search 流式 + 来源卡片
-	const geminiArg = argString({ Provider: "gemini", GeminiKey: "g-key", WebSearch: "1", ImageProvider: "gemini", StreamURL: worker.url });
+	const geminiArg = argString({ Provider: "gemini", GeminiKey: "g-key", WebSearch: "1", ImageProvider: "gemini", StreamURL: worker.url, EnableStream: "1" });
 	const fSearch = await runBundle(surge, "SiriLLM.request.js", { argument: geminiArg, body: siriBody([{ type: "text", text: "今天天气怎么样" }]) });
 	const rSearch = await proxyForward(fSearch);
 	const framesSearch = parseFrames(rSearch.text);
@@ -562,7 +598,7 @@ test("端到端流式：Gemini 原生流式、toolsExclusive 路由联网切换�
 	assert.deepEqual(seen[2].body.tools, [{ google_search: {} }]);
 
 	// 3) 连续改图：第 1 轮画图写入 image_ref -> 第 2 轮追问自动从 Worker 存储读回原图并调用 /images/edits
-	const oaiArg = argString({ Provider: "openai", OpenAIKey: "sk-key", ImageProvider: "openai", StreamURL: worker.url });
+	const oaiArg = argString({ Provider: "openai", OpenAIKey: "sk-key", ImageProvider: "openai", StreamURL: worker.url, EnableStream: "1" });
 	const fDraw1 = await runBundle(surge, "SiriLLM.request.js", { argument: oaiArg, body: siriBody([{ type: "text", text: "画一个红苹果" }]) });
 	const rDraw1 = await proxyForward(fDraw1);
 	const framesDraw1 = parseFrames(rDraw1.text);
@@ -618,7 +654,7 @@ test("粗分片平滑微切片与中途超时优雅封口（不出现空白卡�
 	t.after(() => worker.close());
 
 	const surge = createSurge();
-	const arg = argString({ Provider: "relay", RelayURL: "https://mock.test/v1", RelayModel: "m", RelayKey: "k", StreamURL: worker.url });
+	const arg = argString({ Provider: "relay", RelayURL: "https://mock.test/v1", RelayModel: "m", RelayKey: "k", StreamURL: worker.url, EnableStream: "1" });
 
 	// 1) 单帧 120+ 字粗分片被拆成多帧平滑流出且拼接结果完整
 	const fwdSmooth = await runBundle(surge, "SiriLLM.request.js", { argument: arg, body: siriBody([{ type: "text", text: "写一段话" }]) });

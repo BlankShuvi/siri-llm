@@ -173,7 +173,7 @@ export const resolveImageConfig = args => resolveImage(args);
 export function resolveStreamConfig(args) {
 	const url = normalizeStreamURL(args.StreamURL ?? "");
 	if (!url) return null;
-	return { enabled: (args.EnableStream ?? "1") !== "0", url, token: (args.StreamToken ?? "").replace(/^Bearer\s+/i, "") };
+	return { enabled: args.EnableStream === "1", url, token: (args.StreamToken ?? "").replace(/^Bearer\s+/i, "") };
 }
 
 /**

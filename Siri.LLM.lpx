@@ -6,7 +6,7 @@
 #!loon_version=3.5.1(978)
 #!homepage=https://github.com/SirilLM/siri-llm
 #!icon=https://raw.githubusercontent.com/SirilLM/siri-llm/main/icons/siri-llm.png
-#!date=2026-12-18 10:35:10
+#!date=2026-12-18 10:50:56
 
 [Argument]
 Provider = select,"grok","claude","openai","gemini","deepseek","relay",tag=[对话] 现在用哪一家,desc=grok: Grok（xAI）；claude: Claude（Anthropic）；openai: ChatGPT（OpenAI）；gemini: Gemini（Google）；deepseek: DeepSeek；relay: 普通中转（OpenAI 兼容）；想换一家，只改这一项。
@@ -35,7 +35,7 @@ VisionPrompt = input,"",tag=[视觉智能] 系统提示词,desc=相机识图用�
 MaxTokens = input,"",tag=[通用] 回答最多多少 token,desc=留空由服务商决定（Claude 默认 16000）。
 Timeout = input,"60",tag=[通用] 最多等多少秒,desc=要等模型写完才会显示，画图更慢。范围 10 到 110，默认 60。
 Policy = input,"",tag=[通用] 请求模型时走哪个策略,desc=留空按你的规则自动选。连不上时，填你的代理策略组名称。
-EnableStream = select,"1","0",tag=[流式] 启用流式输出,desc=1: 填了流式地址时逐字输出（默认）；0: 退回本地非流式
+EnableStream = select,"0","1",tag=[流式] 启用流式输出,desc=1: 通过自建 Worker 逐字输出（需填流式地址）；0: 走本地非流式（默认）
 StreamURL = input,"",tag=[流式] 流式服务地址,desc=自建 Worker 地址（如 https://xxx.workers.dev），留空走本地。
 StreamToken = input,"",tag=[流式] 流式访问令牌,desc=可选，与 Worker STREAM_TOKEN 一致。
 AccountText = input,"{model} · {balance}",tag=[设置页] 账号名处显示的文字,desc=可以用：{provider} 服务商、{model} 模型名、{balance} 余额。用「 · 」隔开成几段，哪一段的内容是空的，这一段就不显示。目前只有 DeepSeek 能查余额。
