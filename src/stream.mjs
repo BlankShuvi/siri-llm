@@ -56,6 +56,7 @@ function forwardHeaders({ url, token, headers, accept, contentType }) {
 	}
 	clean.Host = host;
 	clean.Accept = accept;
+	clean["Accept-Encoding"] = "identity";
 	if (contentType) clean["Content-Type"] = contentType;
 	if (token) clean.Authorization = `Bearer ${token}`;
 	clean["X-Siri-Stream-Version"] = String(STREAM_PROTOCOL_VERSION);

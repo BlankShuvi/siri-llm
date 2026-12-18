@@ -9,7 +9,7 @@ import { visionSummary } from "../src/vision.mjs";
 import { createComposeSplitter, createThinkFilter, createUpstreamParser, parseSSEStream } from "./sse.mjs";
 import { IMAGE_TTL_SEC, SESSION_TTL_SEC, createMemoryStore, decryptJson, encryptJson, packImage, trimMessages, unpackImage } from "./store.mjs";
 
-const SSE_HEADERS = { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache", "X-Accel-Buffering": "no" };
+const SSE_HEADERS = { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no" };
 const JSON_HEADERS = { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" };
 /** 信封大小上限（10 MB，足够 4 张改图照片，防止恶意大包 OOM） */
 export const MAX_ENVELOPE_BYTES = 10 * 1024 * 1024;
@@ -195,14 +195,6 @@ async function runImageDraw(fetchImpl, store, imageCfg, messages, call, replyTex
 	}
 }
 
-/** 把一次性错误文字打成 Siri SSE 响应 */
-function errorSseResponse({ mode, contentKey, continueUrl, session, summary, text, feature }) {
-	const rest = mode === "compose" ? composeRest(BLANK_REFINEMENTS) : undefined;
-	const siri = createSiriResponse({ continueUrl, summary, contentKey, rest, model: feature === "vision" ? SIRI_VISION_MODEL_ID : undefined, session });
-	const body = siri.start() + siri.delta(text) + siri.finish();
-	return new Response(body, { status: 200, headers: SSE_HEADERS });
-}
-
 /**
  * 创建平台无关的流式 Worker 处理器（Cloudflare Workers / Vercel Edge / Deno / Node 共用）。
  * @param {{store?:ReturnType<typeof createMemoryStore>,token?:string,region?:string,fetchImpl?:typeof fetch}} [options]
@@ -266,209 +258,212 @@ export function createWorkerHandler({ store: defaultStore = createMemoryStore(),
 		const started = Date.now();
 		const left = () => secondsLeft(started, timeoutSec);
 
-		// 追问且客户端未携带本地前文时，从加密短效存储取回历史上下文
-		let messages = env.messages;
-		if (session?.resumed && !hasHistory && session.id && sessionKey) {
-			const blob = await store.getText(`sess:${session.id}`).catch(() => null);
-			const recalled = blob ? await decryptJson(blob, sessionKey) : null;
-			if (Array.isArray(recalled) && recalled.length > 0) messages = [...recalled, ...messages];
-		}
-
 		const canDraw = feature === "chat" && image?.ok === true;
 		const split = Boolean(canDraw && llm.toolsExclusive && llm.serverTools);
 		const tools = canDraw ? (split ? [IMAGE_TOOL, SEARCH_TOOL] : [IMAGE_TOOL]) : undefined;
 		const serverTools = feature === "chat" ? (split ? undefined : llm.serverTools) : feature === "vision" ? llm.serverTools : undefined;
+
+		const { readable, writable } = new TransformStream();
+		const writer = writable.getWriter();
 		const abort = new AbortController();
+		const onAbort = () => abort.abort();
 		if (request.signal) {
 			if (request.signal.aborted) abort.abort();
-			else request.signal.addEventListener("abort", () => abort.abort(), { once: true });
+			else request.signal.addEventListener("abort", onAbort, { once: true });
 		}
+		writer.closed.catch(() => abort.abort());
 
-		let upstream;
-		let clearUpstreamTimer = () => {};
-		try {
-			({ res: upstream, clear: clearUpstreamTimer } = await openUpstreamStream(fetchImpl, llm, messages, { tools, serverTools, left, signal: abort.signal }));
-		} catch (error) {
-			return errorSseResponse({ mode, contentKey, continueUrl, session, summary, feature, text: failureTextOf(llm, reasonOf(error), imageHint(error)) });
-		}
-
-		const remember = (replyText, imageRef = null) => {
-			if (!session?.id || !sessionKey || !replyText) return;
-			const talk = llm.vision ? messages : stripImages(messages, IMAGE_GONE);
-			const assistantParts = [{ type: "text", text: replyText.slice(0, MAX_SAVED_REPLY_CHARS) }];
-			if (imageRef?.id) assistantParts.push({ type: "image_ref", id: imageRef.id, mime: imageRef.mime });
-			const trimmed = trimMessages([...talk, { role: "assistant", parts: assistantParts }]);
-			waitUntil(
-				encryptJson(trimmed, sessionKey)
-					.then(blob => (blob ? store.putText(`sess:${session.id}`, blob, SESSION_TTL_SEC) : null))
-					.catch(() => {}),
-			);
+		const send = async text => {
+			if (!text || abort.signal.aborted) return;
+			try {
+				await writer.write(encoder.encode(text));
+			} catch {
+				abort.abort();
+			}
 		};
 
-		const readable = new ReadableStream({
-			async start(controller) {
-				const send = text => {
-					if (text) controller.enqueue(encoder.encode(text));
-				};
-				const shell = createSiriEnvelope({ continueUrl, session });
-				const modelEnd = feature === "vision" ? SIRI_VISION_MODEL_ID : undefined;
-				let siri = null;
-				let savedText = "";
-				const emitText = text => {
-					if (!text) return;
-					if (!siri) {
-						siri = createSiriResponse({ contentKey, model: modelEnd, shell });
-						send(siri.start({ opened: true }));
-					}
-					if (savedText.length < MAX_SAVED_REPLY_CHARS) savedText += text;
-					send(siri.delta(text));
-				};
+		const pump = (async () => {
+			const shell = createSiriEnvelope({ continueUrl, session });
+			const modelEnd = feature === "vision" ? SIRI_VISION_MODEL_ID : undefined;
+			let messages = env.messages;
+			let upstream = null;
+			let clearUpstreamTimer = () => {};
+			let siri = null;
+			let savedText = "";
 
-				const emitError = text => {
-					const rest = mode === "compose" ? composeRest(BLANK_REFINEMENTS) : undefined;
-					const errRes = createSiriResponse({ contentKey, model: modelEnd, shell });
-					send(errRes.start({ opened: true }) + errRes.delta(text) + errRes.finish({ summary, rest }));
-				};
-
-				const consumeStream = async (res, { holdToolText, isCompose, onText }) => {
-					const ct = (res.headers.get("content-type") ?? "").toLowerCase();
-					if (ct.includes("application/json")) {
-						// 上游无视 stream:true 返回了完整 JSON：平稳兼容
-						const reply = parseResponse(res.status, await res.text(), ct);
-						const toolCalls = reply.toolCalls;
-						const annotations = reply.annotations ?? [];
-						if (isCompose) {
-							const splitRes = splitCompose(reply.text);
-							onText(splitRes.body);
-							return { toolCalls, annotations, composeRefinements: splitRes.refinements };
-						}
-						const hasRoutedTool = holdToolText && toolCalls.some(item => item.name === IMAGE_TOOL.name || (split && item.name === SEARCH_TOOL.name));
-						if (reply.text && !hasRoutedTool) onText(reply.text);
-						else if (reply.text) savedText += reply.text;
-						return { toolCalls, annotations, composeRefinements: null };
-					}
-					if (!res.body) return { toolCalls: [], annotations: [], composeRefinements: null };
-					const parser = createUpstreamParser();
-					const think = createThinkFilter();
-					const splitter = isCompose ? createComposeSplitter() : null;
-					const pushVisible = raw => {
-						const clean = think.push(raw);
-						if (!clean) return;
-						onText(splitter ? splitter.push(clean) : clean);
-					};
-					await parseSSEStream(res.body, ({ data }) => {
-						let json;
-						try {
-							json = JSON.parse(data);
-						} catch {
-							return;
-						}
-						const { text, hasToolCall } = parser.feed(json);
-						if (!text) return;
-						// 已经确认进入画图或路由联网工具调用时，模型附带的文字仅作保留，不抢先发文本 item
-						if (hasToolCall && !siri && holdToolText) {
-							savedText += text;
-							return;
-						}
-						pushVisible(text);
-					});
-					const restThink = think.flush();
-					if (restThink) onText(splitter ? splitter.push(restThink) : restThink);
-					let composeRefinements = null;
-					if (splitter) {
-						const done = splitter.finish();
-						if (done.tail) onText(done.tail);
-						composeRefinements = done.refinements;
-					}
-					const { toolCalls, annotations } = parser.finalize();
-					return { toolCalls, annotations, composeRefinements };
-				};
-
-				try {
-					send(shell.opening());
-					let { toolCalls, annotations, composeRefinements } = await consumeStream(upstream, {
-						holdToolText: Boolean(tools),
-						isCompose: mode === "compose",
-						onText: emitText,
-					});
-
-					const drawCall = canDraw ? toolCalls.find(item => item.name === IMAGE_TOOL.name) : null;
-					if (drawCall && !siri) {
-						const prompt = String(drawCall.arguments?.prompt ?? "").trim() || userText(messages);
-						const imgRes = createSiriImageResponse({ shell });
-						send(imgRes.progress(prompt));
-						const drawn = await runImageDraw(fetchImpl, store, image, messages, drawCall, savedText, { left, signal: abort.signal });
-						if (drawn.ok) {
-							send(imgRes.finish({ ...drawn.image, prompt: drawn.prompt, caption: drawn.caption, summary }));
-							remember(drawn.caption, drawn.image);
-						} else {
-							emitError(drawn.text);
-						}
-						return;
-					}
-
-					if (split && toolCalls.some(item => item.name === SEARCH_TOOL.name)) {
-						clearUpstreamTimer();
-						clearUpstreamTimer = () => {};
-						if (left() < MIN_SECONDS) {
-							if (!siri) {
-								const fallback = savedText.trim();
-								if (fallback) emitText(fallback);
-								else {
-									emitError(failureTextOf(llm, "等待时间不够了，请把 Timeout 调大一些。"));
-									return;
-								}
-							}
-						} else {
-							const searchLlm = llm.searchSystem ? { ...llm, system: llm.searchSystem } : llm;
-							({ res: upstream, clear: clearUpstreamTimer } = await openUpstreamStream(fetchImpl, searchLlm, messages, { serverTools: llm.serverTools, left, signal: abort.signal }));
-							if (!siri) savedText = "";
-							let needSep = Boolean(siri);
-							const second = await consumeStream(upstream, {
-								holdToolText: false,
-								isCompose: false,
-								onText: text => {
-									if (needSep) {
-										needSep = false;
-										emitText("\n\n");
-									}
-									emitText(text);
-								},
-							});
-							annotations = second.annotations;
-						}
-					}
-
-					if (!siri) {
-						emitError(failureTextOf(llm, "模型没有返回内容。"));
-						return;
-					}
-
-					const finalSummary = feature === "vision" ? visionSummary(savedText) : summary;
-					const rest = mode === "compose" ? composeRest(composeRefinements ?? BLANK_REFINEMENTS) : undefined;
-					send(siri.finish({ summary: finalSummary, rest, annotations, model: modelEnd }));
-					remember(savedText.trim());
-				} catch (error) {
-					const reason = reasonOf(error);
-					if (siri) {
-						send(siri.delta(`\n\n[流式中断：${reason}]`));
-						const rest = mode === "compose" ? composeRest(BLANK_REFINEMENTS) : undefined;
-						send(siri.finish({ summary: feature === "vision" ? visionSummary(savedText) : summary, rest, model: modelEnd }));
-					} else {
-						emitError(failureTextOf(llm, reason, imageHint(error)));
-					}
-				} finally {
-					clearUpstreamTimer();
-					controller.close();
+			const emitText = async text => {
+				if (!text) return;
+				if (!siri) {
+					siri = createSiriResponse({ contentKey, model: modelEnd, shell });
+					await send(siri.start({ opened: true }));
 				}
-			},
-			cancel() {
-				clearUpstreamTimer();
-				abort.abort();
-				upstream.body?.cancel?.().catch(() => {});
-			},
-		});
+				if (savedText.length < MAX_SAVED_REPLY_CHARS) savedText += text;
+				await send(siri.delta(text));
+			};
 
+			const emitError = async text => {
+				const rest = mode === "compose" ? composeRest(BLANK_REFINEMENTS) : undefined;
+				const errRes = createSiriResponse({ contentKey, model: modelEnd, shell });
+				await send(errRes.start({ opened: true }) + errRes.delta(text) + errRes.finish({ summary, rest }));
+			};
+
+			const remember = (replyText, imageRef = null) => {
+				if (!session?.id || !sessionKey || !replyText) return;
+				const talk = llm.vision ? messages : stripImages(messages, IMAGE_GONE);
+				const assistantParts = [{ type: "text", text: replyText.slice(0, MAX_SAVED_REPLY_CHARS) }];
+				if (imageRef?.id) assistantParts.push({ type: "image_ref", id: imageRef.id, mime: imageRef.mime });
+				const trimmed = trimMessages([...talk, { role: "assistant", parts: assistantParts }]);
+				waitUntil(
+					encryptJson(trimmed, sessionKey)
+						.then(blob => (blob ? store.putText(`sess:${session.id}`, blob, SESSION_TTL_SEC) : null))
+						.catch(() => {}),
+				);
+			};
+
+			const consumeStream = async (res, { holdToolText, isCompose, onText }) => {
+				const ct = (res.headers.get("content-type") ?? "").toLowerCase();
+				if (ct.includes("application/json")) {
+					// 上游无视 stream:true 返回了完整 JSON：平稳兼容
+					const reply = parseResponse(res.status, await res.text(), ct);
+					const toolCalls = reply.toolCalls;
+					const annotations = reply.annotations ?? [];
+					if (isCompose) {
+						const splitRes = splitCompose(reply.text);
+						await onText(splitRes.body);
+						return { toolCalls, annotations, composeRefinements: splitRes.refinements };
+					}
+					const hasRoutedTool = holdToolText && toolCalls.some(item => item.name === IMAGE_TOOL.name || (split && item.name === SEARCH_TOOL.name));
+					if (reply.text && !hasRoutedTool) await onText(reply.text);
+					else if (reply.text) savedText += reply.text;
+					return { toolCalls, annotations, composeRefinements: null };
+				}
+				if (!res.body) return { toolCalls: [], annotations: [], composeRefinements: null };
+				const parser = createUpstreamParser();
+				const think = createThinkFilter();
+				const splitter = isCompose ? createComposeSplitter() : null;
+				const pushVisible = async raw => {
+					const clean = think.push(raw);
+					if (!clean) return;
+					await onText(splitter ? splitter.push(clean) : clean);
+				};
+				await parseSSEStream(res.body, async ({ data }) => {
+					let json;
+					try {
+						json = JSON.parse(data);
+					} catch {
+						return;
+					}
+					const { text, hasToolCall } = parser.feed(json);
+					if (!text) return;
+					// 已经确认进入画图或路由联网工具调用时，模型附带的文字仅作保留，不抢先发文本 item
+					if (hasToolCall && !siri && holdToolText) {
+						savedText += text;
+						return;
+					}
+					await pushVisible(text);
+				});
+				const restThink = think.flush();
+				if (restThink) await onText(splitter ? splitter.push(restThink) : restThink);
+				let composeRefinements = null;
+				if (splitter) {
+					const done = splitter.finish();
+					if (done.tail) await onText(done.tail);
+					composeRefinements = done.refinements;
+				}
+				const { toolCalls, annotations } = parser.finalize();
+				return { toolCalls, annotations, composeRefinements };
+			};
+
+			try {
+				await send(shell.opening());
+				// 追问且客户端未携带本地前文时，从加密短效存储取回历史上下文
+				if (session?.resumed && !hasHistory && session.id && sessionKey) {
+					const blob = await store.getText(`sess:${session.id}`).catch(() => null);
+					const recalled = blob ? await decryptJson(blob, sessionKey) : null;
+					if (Array.isArray(recalled) && recalled.length > 0) messages = [...recalled, ...messages];
+				}
+
+				({ res: upstream, clear: clearUpstreamTimer } = await openUpstreamStream(fetchImpl, llm, messages, { tools, serverTools, left, signal: abort.signal }));
+				let { toolCalls, annotations, composeRefinements } = await consumeStream(upstream, {
+					holdToolText: Boolean(tools),
+					isCompose: mode === "compose",
+					onText: emitText,
+				});
+
+				const drawCall = canDraw ? toolCalls.find(item => item.name === IMAGE_TOOL.name) : null;
+				if (drawCall && !siri) {
+					const prompt = String(drawCall.arguments?.prompt ?? "").trim() || userText(messages);
+					const imgRes = createSiriImageResponse({ shell });
+					await send(imgRes.progress(prompt));
+					const drawn = await runImageDraw(fetchImpl, store, image, messages, drawCall, savedText, { left, signal: abort.signal });
+					if (drawn.ok) {
+						await send(imgRes.finish({ ...drawn.image, prompt: drawn.prompt, caption: drawn.caption, summary }));
+						remember(drawn.caption, drawn.image);
+					} else {
+						await emitError(drawn.text);
+					}
+					return;
+				}
+
+				if (split && toolCalls.some(item => item.name === SEARCH_TOOL.name)) {
+					clearUpstreamTimer();
+					clearUpstreamTimer = () => {};
+					if (left() < MIN_SECONDS) {
+						if (!siri) {
+							const fallback = savedText.trim();
+							if (fallback) await emitText(fallback);
+							else {
+								await emitError(failureTextOf(llm, "等待时间不够了，请把 Timeout 调大一些。"));
+								return;
+							}
+						}
+					} else {
+						const searchLlm = llm.searchSystem ? { ...llm, system: llm.searchSystem } : llm;
+						({ res: upstream, clear: clearUpstreamTimer } = await openUpstreamStream(fetchImpl, searchLlm, messages, { serverTools: llm.serverTools, left, signal: abort.signal }));
+						if (!siri) savedText = "";
+						let needSep = Boolean(siri);
+						const second = await consumeStream(upstream, {
+							holdToolText: false,
+							isCompose: false,
+							onText: async text => {
+								if (needSep) {
+									needSep = false;
+									await emitText("\n\n");
+								}
+								await emitText(text);
+							},
+						});
+						annotations = second.annotations;
+					}
+				}
+
+				if (!siri) {
+					await emitError(failureTextOf(llm, "模型没有返回内容。"));
+					return;
+				}
+
+				const finalSummary = feature === "vision" ? visionSummary(savedText) : summary;
+				const rest = mode === "compose" ? composeRest(composeRefinements ?? BLANK_REFINEMENTS) : undefined;
+				await send(siri.finish({ summary: finalSummary, rest, annotations, model: modelEnd }));
+				remember(savedText.trim());
+			} catch (error) {
+				const reason = reasonOf(error);
+				if (siri) {
+					await send(siri.delta(`\n\n[流式中断：${reason}]`));
+					const rest = mode === "compose" ? composeRest(BLANK_REFINEMENTS) : undefined;
+					await send(siri.finish({ summary: feature === "vision" ? visionSummary(savedText) : summary, rest, model: modelEnd }));
+				} else {
+					await emitError(failureTextOf(llm, reason, imageHint(error)));
+				}
+			} finally {
+				clearUpstreamTimer();
+				request.signal?.removeEventListener("abort", onAbort);
+				upstream?.body?.cancel?.().catch(() => {});
+				await writer.close().catch(() => {});
+			}
+		})();
+
+		waitUntil(pump);
 		return new Response(readable, { status: 200, headers: SSE_HEADERS });
 	};
 }
