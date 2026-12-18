@@ -1,6 +1,6 @@
 import { Storage } from "./deps.mjs";
 import { log } from "./log.mjs";
-import { IMAGE_GONE } from "./siri.mjs";
+import { FILE_GONE, IMAGE_GONE } from "./siri.mjs";
 
 /** 追问的请求里只有新的一句话，前文要自己记：回答之后把对话存下来，追问时按会话号取回 */
 const KEY = "SiriLLMSessions";
@@ -34,8 +34,8 @@ function fit(messages) {
  */
 function thinPhotos(entries, room) {
 	const thin = part => {
-		if (part.type !== "image") return part;
-		if (part.data.length > room) return { type: "text", text: IMAGE_GONE };
+		if (part.type !== "image" && part.type !== "file") return part;
+		if (part.data.length > room) return { type: "text", text: part.type === "file" ? FILE_GONE : IMAGE_GONE };
 		room -= part.data.length;
 		return part;
 	};

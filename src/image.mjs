@@ -3,11 +3,12 @@ import { base64ToBytes, bytesToBase64, describeImage, randomHex } from "./bytes.
 import { IMAGE_HOST, IMAGE_PATH, USER_AGENT } from "./constants.mjs";
 import { headerOf } from "./headers.mjs";
 import { UpstreamError, apiRoot, endpoint, errorMessage, failureText, fetchWithRetry, mergeHeaders, notJsonError } from "./llm.mjs";
-import { CHUNK_CHARS, MAX_CHUNKS, loadImage, saveImage } from "./state.mjs";
+import { MAX_MEDIA_BYTES, downloadBinary } from "./media.mjs";
+import { loadImage, saveImage } from "./state.mjs";
 import { GEMINI_ROOT, isGeminiURL, isOpenAIURL, isXAIURL } from "./urls.mjs";
 
 /** 图片原文件的大小上限：最多 MAX_CHUNKS 块，每块 CHUNK_CHARS 个 base64 字符（3 字节变 4 个字符） */
-export const MAX_IMAGE_BYTES = (MAX_CHUNKS * CHUNK_CHARS * 3) / 4;
+export const MAX_IMAGE_BYTES = MAX_MEDIA_BYTES;
 /** 改图时最多带上几张参考照片，避免单次请求体过大 */
 export const MAX_EDIT_IMAGES = 4;
 
@@ -155,26 +156,6 @@ export function parseImageResponse(status, body, contentType) {
 }
 
 /**
- * 下载一张图片。
- * @param {string} url 图片网址
- * @param {{timeout:number,policy?:string}} options 超时（秒）和请求用的策略
- * @returns {Promise<Uint8Array>} 图片字节
- * @throws {UpstreamError} 下载失败时
- */
-async function downloadImage(url, { timeout, policy }) {
-	let response;
-	try {
-		response = await fetchWithRetry({ url, method: "GET", headers: { Accept: "image/*", "User-Agent": USER_AGENT }, timeout, "binary-mode": true, ...(policy && { policy }) });
-	} catch (error) {
-		throw new UpstreamError(`下载图片失败：${failureText(error)}`);
-	}
-	if (response.status < 200 || response.status >= 300) throw new UpstreamError(`下载图片失败：HTTP ${response.status}`, response.status);
-	const data = response.bodyBytes ?? response.body;
-	if (!ArrayBuffer.isView(data)) throw new UpstreamError("下载图片失败：拿到的不是图片数据。");
-	return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-}
-
-/**
  * 请求画图或改图接口，读出结果（图片内容或网址）。
  * @param {object} image resolveConfig 里的 image 配置
  * @param {string} prompt 画图或改图用的描述
@@ -218,7 +199,7 @@ export async function generateImage(image, prompt, options = {}) {
 	images = null;
 	// 下载只能用生成剩下的时间，两段加起来不能超过总时限
 	const left = Math.max(1, secondsLeft(started, timeout));
-	const bytes = result.b64 ? base64ToBytes(result.b64) : await downloadImage(result.url, { timeout: left, policy });
+	const bytes = result.b64 ? base64ToBytes(result.b64) : (await downloadBinary(result.url, { timeout: left, policy, accept: "image/*", maxBytes: Infinity, allowEmpty: true, label: "下载图片" })).bytes;
 	if (bytes.length === 0) throw new UpstreamError("上游返回的图片是空的。");
 	return bytes;
 }

@@ -207,12 +207,13 @@ security dump-trust-settings -d
 
 - 支持以下配置：
   - **OpenAI / Grok Responses 格式**（内置 ChatGPT、内置 Grok、中转选 `responses` 或自定义服务商选 OpenAI Responses）：自动带上 `{"type": "web_search"}`，可与画图同时使用。
-  - **Gemini 原生格式**（内置 Gemini，走 `:generateContent`）：自动带上 `{"google_search": {}}`；与画图由模型自动切换。
-  - **Claude 格式**（内置 Claude、中转选 `anthropic` 或自定义服务商选 Claude 格式）：自动带上 `web_search_20250305`。Claude 模型可与画图同请求共存；若经兼容中转在 Claude 格式下调用 Gemini（映射为 Google Search），与画图由模型自动切换。
+  - **Gemini 原生格式**（内置 Gemini，走 `:generateContent`）：自动带上 `{"google_search": {}}`，消息含网址时按需附加 `{"url_context": {}}` 阅读指定网页；与画图由模型自动切换。
+  - **Claude 格式**（内置 Claude、中转选 `anthropic` 或自定义服务商选 Claude 格式）：自动带上 `web_search_20250305`，消息含网址且非 Gemini 中转时按需附加 `web_fetch_20250910`（配 `anthropic-beta: web-fetch-2025-09-10`）。Claude 模型可与画图同请求共存；若经兼容中转在 Claude 格式下调用 Gemini（映射为 Google Search），与画图由模型自动切换。
   - **DeepSeek 的 `deepseek-flash`**：带上 `deepseek_web_search` 与 `deepseek_read_url` 两个工具，关闭思考，与画图由模型自动切换（上游限制原因见[已知限制](#已知限制)）。
-- 回答下面附来源卡片。模块把各家返回的引用（`message.annotations`、Responses `annotations`、xAI 顶层 `citations`、Gemini `groundingMetadata.groundingChunks`、Anthropic `citations` 及 `web_search_tool_result`）统一转成千问的 `url_citation`：同一个网址只留一条，只收 http(s) 开头的，最多 20 条。
-- 用于 Siri 对话、视觉智能（及面板测试）；写作工具不联网。
-- 上游拒绝工具时一级一级去掉再试：联网和画图都开着，先只去掉联网（画图照旧，这次回答不联网），还被拒才全去掉（只能聊天）。Claude 的管理员关了联网搜索时也这样处理，日志里有说明。
+  - **关闭联网搜索或无原生网页工具时**：当用户消息里明确给出具体网址（`http(s)://`），脚本会自动按需抓取最多 2 个网页正文（受时间预算与长度上限约束）注入上下文，并附带来源卡片，且不写入持久化会话存储。
+- 回答下面附来源卡片。模块把各家返回的引用（`message.annotations`、Responses `annotations`、xAI 顶层 `citations`、Gemini `groundingMetadata.groundingChunks` 与 `urlContextMetadata`、Anthropic `citations` / `web_search_tool_result` / `web_fetch_tool_result`，以及客户端抓取的网页）统一转成千问的 `url_citation`：同一个网址只留一条，只收 http(s) 开头的，最多 20 条。
+- 用于 Siri 对话、视觉智能、写作工具「撰写」（及面板测试）；校对 / 改写 / 总结子任务不联网。
+- 上游拒绝工具时一级一级去掉再试：若拒收 `url_context` / `web_fetch`，优先只去掉网页阅读扩展并保留主联网搜索；联网和画图都开着时，先去掉联网（画图照旧），还被拒才全去掉（只能聊天）。Claude 的管理员关了联网搜索时也这样处理，日志里有说明。
 - 追问时只带上回答文字，上一轮读过的链接内容不会带上。
 - 搜索比普通回答慢，等不到结果就把 `Timeout` 调大。
 
@@ -233,26 +234,33 @@ Siri 的设置页会显示千问账号（原来是手机号）。模块把这个
 
 ## 创作（写作工具）
 
-iOS 的写作工具里的「撰写」也用千问。它和 Siri 发到同一个地址（`/v1/sessions/responses`），请求里的 `response_configuration_group_id` 是 `compose_none`，User-Agent 是 `WritingTools`，要求返回的 JSON 是 `{"body": "正文", "refinements": ["修改建议", "修改建议", "修改建议"]}`（Siri 对话要的是 `content`、`suggestions`、`summary`）。事件格式和 Siri 的文字回答完全一样，只有这段 JSON 不同；模块照要求的格式返回：
+iOS 写作工具发往同一个地址（`/v1/sessions/responses`），User-Agent 是 `WritingTools`。其中「撰写」的 `response_configuration_group_id` 是 `compose_none`，要求返回的 JSON 是 `{"body": "正文", "refinements": ["修改建议", "修改建议", "修改建议"]}`；校对、改写、总结等子任务则按各自 `response_configuration_group_id` 与 `response_format.json_schema` 适配：
 
-- **识别**：请求里的 `response_configuration_group_id` 以 `compose` 开头，或者 `response_format.json_schema.content_property` 不是 `content`（撰写是 `body`），就按创作处理；放正文的键用请求里要求的那个。
-- **提示词**：创作有自己的内置提示词（写作助手：直接给成品、信息不够用【】标出来而不是反问、改稿时给全文）。想换，用模块参数 `ComposePrompt`，或者设置面板里的「写作工具提示词」。对话用的 `SystemPrompt` 不影响创作。
-- **正文 + 三条修改建议**：脚本会在提示词后面自动附上输出格式的要求（正文写完另起一行写 `@@@`，再写三行建议），这一段不用写，也改不掉。拿到回答后按单独成行的 `@@@` 拆开。模型没按格式写时，整段当正文，建议用默认的三条（「改成更简短的版本」等）；建议不够三条，也用默认的补齐。
-- **不画图，也不清理唤起说法**：撰写里是打字输入的要求，不是语音，所以不会去掉开头的「问千问」之类；也不会给模型画图工具。
+- **识别与子任务**：按 `response_configuration_group_id` 识别撰写（`compose*`）、校对（`proofread*`）、改写与语气（`rewrite*` / `friendly` / `professional` / `concise`）、总结与形式（`summarize*` / `keypoints` / `list` / `table`）；正文字段使用请求要求的 `content_property`，是否附带 `refinements` 遵循请求里的 `json_schema`。
+- **提示词**：撰写使用 `ComposePrompt`（或内置提示词），校对 / 改写 / 总结使用对应的编辑提示词，避免把待修改原文误当成新文章要求。对话用的 `SystemPrompt` 不影响写作工具。
+- **撰写配图、联网与 `RequestUserInfoTool`**：撰写模式支持接入 `generate_image`（生成配图）、联网搜索与指定网址阅读（附来源卡片），并识别请求声明的 `RequestUserInfoTool`（缺少关键必填信息时由模型给出简短追问与最多 3 个可点选选项填入 `refinements`）。校对 / 改写 / 总结子任务不带画图与联网工具。
+- **不清理唤起说法**：写作工具里是打字或选中文本，不是语音，不会去掉开头的「问千问」之类。
 - **追问**：点修改建议会再发一个请求，带着之前的对话。客户端如果把我们返回的 JSON 原样带回来，脚本会先还原成正文再给模型（Siri 对话的追问也一样处理）。
 - **出错**时（模型报错、没配好）错误说明显示在正文里，修改建议是三个空字符串。
 - 「最近」那一行和日志里都会标明是创作。
-- 不想用你的模型来写，把 `EnableCompose` 填 `0`（或在设置面板的「接管」页关掉），「撰写」就原样交给千问。
+- 不想用你的模型来写，把 `EnableCompose` 填 `0`（或在设置面板的「接管」页关掉），写作工具就原样交给千问。
 
 ## 视觉智能
 
 相机的「视觉智能」（对着东西拍一下，问这是什么）也用千问。它和 Siri 发到同一个地址，User-Agent 是 `VisualIntelligence`，`response_configuration_group_id` 是 `siri.visualIntelligenceCamera`；用户消息里只有一张照片，没有文字。要求返回的 JSON 和 Siri 对话一样（`content`、`suggestions`、`summary`）。
 
-- **提示词**：模型能识图，就用视觉智能自己的提示词（内置的：先说明图里主要是什么，有文字就读出来并翻译成中文，简洁、不寒暄，看不清就如实说）。想换，用 `VisionPrompt`，或者设置面板里的「视觉智能提示词」。不画图；打开[联网搜索](#联网搜索)且当前模型支持时，会先搜索再回答并附来源卡片，上游不接受工具时自动退回普通识图。
+- **提示词与能力**：模型能识图，就用视觉智能自己的提示词（想换用 `VisionPrompt`）。纯拍照无文字时保持单轮识图（打开[联网搜索](#联网搜索)时先搜索并附来源卡片）；当用户在视觉智能里附带文字指令或追问要求修图/改图，且已配置绘图服务商时，会开放 `generate_image` 直接基于相机照片或上一轮生成图连续改图。支持内联 base64 与远程 `https://` 图片链接自动拉取。
 - **要能识图的模型**：Grok、Claude、GPT、Gemini、DeepSeek 和中转默认当成能识图的。只有 DeepSeek 的 `deepseek-v4-pro` 例外：官方说明它不支持图片，会当成不能识图（`deepseek-flash` 可以）。
 - **模型不能识图时**，不去问模型（问了也只会瞎编），直接在回答里说明，并告诉你两条出路：换成能识图的模型，或者在「接管」里关掉视觉智能，让它交给千问。
 - **追问**：接着问时，请求里只有新的一句话，照片从存下的前文里一起带上，见[追问](#追问)。
 - `summary`（标题）取回答的第一句话，去掉 Markdown 符号，最多 20 个字。
+
+## 文档与文件附件
+
+在 Siri 对话或写作工具中附带文档 / PDF / 纯文本文件（含内联 `file` / `input_file` / `document` / `file_data` 与远程 `file_url`）时：
+
+- **纯文本与代码文件**（`.txt`、`.md`、`.csv`、`.json`、`.xml`、`.html`、常见源码等）会在本地自动 UTF-8 解码为带文件名标题的文本块（上限 6 万字），所有对话模型（含 DeepSeek、Grok 与各类中转）均可直接理解。
+- **PDF 与二进制文档**：按当前协议原生编码——Gemini 走 `inlineData`、Claude 走 `document` block（原生支持 PDF）、OpenAI Responses 走 `input_file`、OpenAI Chat / Azure 走 `file`；追问时与照片共享 2.4 MB 本地前文配额，超限自动淘汰。若上游仅传服务端 `file_id`（需先走 `/v1/files` 上传），脚本会给出明确占位提示且不编造内容。
 - 响应结束时的 `model` 是 `qwenapp-apple-vqa-siri`，和真实响应一样。真实响应里还带「来源」类的标注事件，模块不模拟。
 - 「最近」那一行和请求记录里标明是视觉；不想用你的模型识图，把 `EnableVision` 填 `0`。
 
@@ -384,7 +392,7 @@ iOS 的写作工具里的「撰写」也用千问。它和 Siri 发到同一个�
 ## 已知限制
 
 - **要等模型写完才会显示。** Surge 的脚本只能一次性返回整个响应，没有逐字出现的效果。写长文请用速度快的模型，并把 `Timeout` 调大。
-- **没有文件、紧急呼叫这些工具，联网搜索要自己打开。** Siri 请求里带的这几个工具声明会被忽略。联网搜索见[联网搜索](#联网搜索)；没打开或接口不支持时，问天气、新闻这类需要实时数据的问题，模型可能会编造答案。
+- **没有紧急呼叫等系统客户端工具，纯服务端 `file_id` 文件需后续抓包确认 `/v1/files` 协议。** 内联/远程 PDF 与纯文本附件、指定网址抓取均已支持；但若客户端先上传至未拦截的服务端文件接口再仅传 `file_id`，脚本会明确提示无法读取而不编造。联网搜索见[联网搜索](#联网搜索)。
 - **DeepSeek / Gemini 原生联网搜索与画图不能同请求混发，改由模型首轮双工具自动切换。** DeepSeek 关闭思考时，接口不让联网工具和画图这类客户端工具一起发（[@TFOjojo](https://github.com/TFOjojo) 用真实密钥试过，回 400）；打开思考可以一起发，但联网会变成耗时更长的「深度思考搜索」，续聊时还要把之前的思考内容传回去，模块默认不这样做，细节见[开发说明](DEVELOPMENT.md)。联网搜索本身由 [@find-deer-by-dust](https://github.com/find-deer-by-dust) 用真实密钥试过，正常。Responses 和 Claude 格式的联网搜索由 [@flipped0119](https://github.com/flipped0119) 在自己的中转上试过，正常。来源卡片的 Siri 事件名和字段来自 [@shine1973](https://github.com/shine1973) 的提交，没有对照千问的真实响应。
 - **真机上验证过文字回答**（iOS 27.3 的 Siri 能正常显示，Surge 和 Loon 都试过）。续聊和 Gemini 画图的写法由 [@Rabbit-Spec](https://github.com/Rabbit-Spec) 在 iOS 和 Mac 上测试过。画图和设置页账号名由 [@find-deer-by-dust](https://github.com/find-deer-by-dust) 在 Shadowrocket 上试过，正常。
 - **Quantumult X、Stash 的脚本没有在真机上用过。** Quantumult X 的远程重写导入由 [@macdaox](https://github.com/macdaox) 在真机上试过，正常；配置文件的写法对照各家官方文档，脚本在模拟的运行环境里跑过。没验证的有：Quantumult X 的「原样放行」和存大图、Stash 磁贴点一下跳到面板、Stash 的覆写参数（表单显示，以及脚本的 `argument` 里 `${args.名称|json}` 能不能被代入：官方文档只给了定时脚本的例子）。
@@ -392,7 +400,7 @@ iOS 的写作工具里的「撰写」也用千问。它和 Siri 发到同一个�
 - **Quantumult X 上，模型最好在 10 秒内答完。** 官方示例配置写明，脚本发请求（`$task.fetch`）默认 10 秒超时，没有写怎么调大，所以把 `Timeout` 调大不一定有用。这一条依据官方说明，没有在真机上量过。答得慢的模型和画图可能被中途断开，提示「连不上模型服务」；请选响应快的模型，或在设置里调低「回答长度上限」。
 - **创作还没有在真机上用过。** 请求格式和响应格式都对照了真实抓包（响应有自动测试和样本对照），但输出格式靠提示词约定，不是接口的 JSON 模式，不同模型遵守得不一样；没遵守时退回默认的三条建议。
 - **视觉智能在 iOS 27.3 的真机上用过**，首次识图和追问都能显示。请求格式和响应格式对照了真实抓包（响应有自动测试对照）；追问带上照片是照抓包改的，还没有在真机上再试。能不能识图取决于你选的模型；真实响应里的「来源」标注事件没有模拟。
-- **写作工具里只适配了「撰写」。** 校对、改写、总结等功能的请求格式还没抓过：如果它们也走这个地址、`content_property` 也是 `body`，会被当成「撰写」处理（把选中的文字当成要求来写）；格式不同的，会按 Siri 对话处理。要适配，把请求和响应抓给我。`RequestUserInfoTool`（让用户补充信息的客户端工具）没有支持，信息不够时模型会用【】占位。
+- **写作工具子任务与 `RequestUserInfoTool` 尚未经过真机抓包对照。** 已按 `response_configuration_group_id` 与 `json_schema` 适配校对、改写、总结，并将 `RequestUserInfoTool` 调用安全映射为正文追问与 `refinements` 可点选选项（待捕获原生弹窗 SSE 事件格式后可升级为原生弹窗）。
 - **自定义服务商只用本地的假上游测过。** OpenAI Responses、Azure OpenAI、Claude 格式中转的请求和返回都对照官方文档写，没有拿真实服务验证；各家中转对额外参数、认证头的要求不一样，连不上或者报错时，先看设置面板「测试连接」里的原因，再调高级选项。
 - **设置面板的功能在 Loon 的真机上用过，正常**（Surge 上还没试）；现在的新界面（主题、顶栏颜色、动态背景的耗电）还没有在真机上看过。面板页面在电脑浏览器里按手机尺寸、宽屏、浅色和深色看过，前后端的完整流程（包括打包后的脚本）有自动测试。
 - **追问的真实响应没有抓到。** 请求的格式抓过；响应是照第一次回答的格式、去掉 `session.created` 写的，千问的服务器不认模块编的会话号，抓不到它对追问的真实响应。这种写法由 [@Rabbit-Spec](https://github.com/Rabbit-Spec) 在 iOS 和 Mac 上测试过。

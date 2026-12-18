@@ -118,3 +118,122 @@ export function describeImage(bytes) {
 
 	return { mime: "image/png", ext: "png", width: 1024, height: 1024, known: false };
 }
+
+/**
+ * UTF-8 字节 → 字符串（不依赖 TextDecoder，各代理工具脚本引擎均可运行）。
+ * 跳过开头 UTF-8 BOM；非法字节序列用 U+FFFD 替代；超过 maxChars 时立即截断，避免大文件耗尽内存。
+ * @param {Uint8Array} bytes 原始字节
+ * @param {number} [maxChars=60000] 最多解码多少个码点
+ * @returns {{text:string,truncated:boolean}} 解码后的文本与是否被截断
+ */
+export function bytesToUtf8(bytes, maxChars = 60_000) {
+	const chunks = [];
+	let piece = "";
+	let count = 0;
+	let i = bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
+	const push = ch => {
+		piece += ch;
+		count++;
+		if (piece.length >= 4096) {
+			chunks.push(piece);
+			piece = "";
+		}
+	};
+	while (i < bytes.length && count < maxChars) {
+		const b0 = bytes[i];
+		if (b0 < 0x80) {
+			push(String.fromCharCode(b0));
+			i++;
+		} else if (b0 >= 0xc2 && b0 <= 0xdf && i + 1 < bytes.length && (bytes[i + 1] & 0xc0) === 0x80) {
+			push(String.fromCharCode(((b0 & 0x1f) << 6) | (bytes[i + 1] & 0x3f)));
+			i += 2;
+		} else if (b0 >= 0xe0 && b0 <= 0xef && i + 2 < bytes.length && (bytes[i + 1] & 0xc0) === 0x80 && (bytes[i + 2] & 0xc0) === 0x80) {
+			const cp = ((b0 & 0x0f) << 12) | ((bytes[i + 1] & 0x3f) << 6) | (bytes[i + 2] & 0x3f);
+			if (cp >= 0x800 && (cp < 0xd800 || cp > 0xdfff)) {
+				push(String.fromCharCode(cp));
+				i += 3;
+			} else {
+				push("\ufffd");
+				i++;
+			}
+		} else if (b0 >= 0xf0 && b0 <= 0xf4 && i + 3 < bytes.length && (bytes[i + 1] & 0xc0) === 0x80 && (bytes[i + 2] & 0xc0) === 0x80 && (bytes[i + 3] & 0xc0) === 0x80) {
+			const cp = ((b0 & 0x07) << 18) | ((bytes[i + 1] & 0x3f) << 12) | ((bytes[i + 2] & 0x3f) << 6) | (bytes[i + 3] & 0x3f);
+			if (cp >= 0x10000 && cp <= 0x10ffff) {
+				push(String.fromCodePoint(cp));
+				i += 4;
+			} else {
+				push("\ufffd");
+				i++;
+			}
+		} else {
+			push("\ufffd");
+			i++;
+		}
+	}
+	if (piece) chunks.push(piece);
+	return { text: chunks.join(""), truncated: i < bytes.length };
+}
+
+/** 常见文件扩展名 → MIME 类型 */
+const EXT_MIME = {
+	pdf: "application/pdf",
+	txt: "text/plain",
+	md: "text/markdown",
+	markdown: "text/markdown",
+	csv: "text/csv",
+	tsv: "text/tab-separated-values",
+	json: "application/json",
+	xml: "application/xml",
+	html: "text/html",
+	htm: "text/html",
+	yml: "text/yaml",
+	yaml: "text/yaml",
+	log: "text/plain",
+	js: "text/javascript",
+	mjs: "text/javascript",
+	ts: "text/typescript",
+	py: "text/x-python",
+	swift: "text/x-swift",
+	java: "text/x-java",
+	go: "text/x-go",
+	rs: "text/x-rust",
+	c: "text/x-c",
+	cpp: "text/x-c++",
+	h: "text/x-c",
+	sh: "text/x-sh",
+	sql: "text/x-sql",
+	png: "image/png",
+	jpg: "image/jpeg",
+	jpeg: "image/jpeg",
+	webp: "image/webp",
+	gif: "image/gif",
+};
+
+/**
+ * 按文件名后缀推断 MIME 类型。
+ * @param {string} [filename] 文件名或网址路径
+ * @returns {string} MIME 类型，不认识时返回空字符串
+ */
+export function mimeByName(filename) {
+	const match = /\.([a-z0-9]{1,10})(?:[?#]|$)/i.exec(String(filename ?? "").trim());
+	return match ? (EXT_MIME[match[1].toLowerCase()] ?? "") : "";
+}
+
+/**
+ * 结合字节魔数、HTTP Content-Type 与文件名判断真实 MIME 类型（优先图片和 PDF 魔数）。
+ * @param {Uint8Array} bytes 文件字节
+ * @param {string} [contentType] 响应头 Content-Type
+ * @param {string} [filename] 文件名或 URL
+ * @returns {string} MIME 类型
+ */
+export function sniffMime(bytes, contentType = "", filename = "") {
+	const image = describeImage(bytes);
+	if (image.known) return image.mime;
+	if (bytes.length >= 5 && bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46 && bytes[4] === 0x2d) return "application/pdf";
+	const headerMime = String(contentType ?? "")
+		.split(";")[0]
+		.trim()
+		.toLowerCase();
+	if (headerMime && headerMime !== "application/octet-stream") return headerMime;
+	return mimeByName(filename) || headerMime || "application/octet-stream";
+}

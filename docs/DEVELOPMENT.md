@@ -48,7 +48,8 @@ src/models.mjs       向服务商要模型列表（并提取接口返回的思�
 src/thinking.mjs     各主流对话与绘图模型的官方思考档位清单、API 能力解析与按协议映射请求体（未知模型在面板里切换为手填输入框）
 src/test-model.mjs   测试模型（Surge 面板和设置面板共用）
 src/now.mjs          「当前时间」说明
-src/compose.mjs      创作（写作工具里的「撰写」）：内置提示词、输出格式、把回答拆成正文和三条建议
+src/compose.mjs      写作工具（撰写、校对、改写、总结）：子任务提示词、输出格式、拆分正文与建议、RequestUserInfoTool 格式化
+src/media.mjs        远程图片/文件附件受限下载、纯文本附件 UTF-8 解码、客户端按需网页正文抓取
 src/vision.mjs       视觉智能（相机识图）：内置提示词、不能识图时的说明、标题
 src/features.mjs     接管项：按 User-Agent 认出是哪个功能发的请求、各自的开关和说明
 src/headers.mjs      读请求头（名字不分大小写）

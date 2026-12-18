@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { surge } from "./surge-global.mjs";
 import { KEEP_CHARS, KEEP_MESSAGES, KEEP_MS, KEEP_PHOTO_CHARS, KEEP_SESSIONS, recallConversation, rememberConversation } from "../src/session.mjs";
-import { IMAGE_GONE } from "../src/siri.mjs";
+import { FILE_GONE, IMAGE_GONE } from "../src/siri.mjs";
 
 const say = (role, text) => ({ role, parts: [{ type: "text", text }] });
 const TALK = [say("user", "你好"), say("assistant", "你好，我是你的模型")];
@@ -176,4 +176,14 @@ test("存储写不进去（返回失败或抛错）：不抛出，返回 false�
 	}
 	assert.deepEqual(recallConversation("sess_a", 2), TALK);
 	assert.deepEqual(recallConversation("sess_b", 2), []);
+});
+
+test("文档附件与照片共享本地 2.4MB 配额：放得下就保留，超限时替换为 FILE_GONE", () => {
+	surge.reset();
+	const small = { type: "file", mime: "application/pdf", data: "A".repeat(1000), filename: "a.pdf" };
+	const huge = { type: "file", mime: "application/pdf", data: "B".repeat(KEEP_PHOTO_CHARS + 1), filename: "b.pdf" };
+	rememberConversation("sess_doc", [{ role: "user", parts: [small, { type: "text", text: "总结" }] }, say("assistant", "摘要")], 1);
+	assert.deepEqual(recallConversation("sess_doc", 1)[0].parts[0], small);
+	rememberConversation("sess_big", [{ role: "user", parts: [huge, { type: "text", text: "总结" }] }, say("assistant", "摘要")], 2);
+	assert.deepEqual(recallConversation("sess_big", 2)[0].parts[0], { type: "text", text: FILE_GONE });
 });

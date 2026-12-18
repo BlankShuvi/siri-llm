@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { SIRI_MODEL_ID, buildComposeBody, buildSiriBody, cleanSpeech, createSiriResponse, detectRequest, parseSiriRequest } from "../src/siri.mjs";
+import { SIRI_MODEL_ID, buildComposeBody, buildSiriBody, buildSiriImageBody, cleanSpeech, createSiriResponse, detectRequest, parseSiriRequest } from "../src/siri.mjs";
 import { composeBody, joinDeltas, parseFrames, siriBody } from "./helpers.mjs";
 
 /** 真实的 Siri 对话请求里和「种类」有关的部分（来自抓包） */
@@ -10,21 +10,35 @@ const chatRequest = {
 	input: [{ type: "message", message: { role: "user", content: [{ type: "text", text: "你好" }] } }],
 };
 
-test("detectRequest：Siri 对话是 chat，正文放在 content；写作工具的撰写是 compose，正文放在 body", () => {
-	assert.deepEqual(detectRequest(chatRequest), { mode: "chat", contentKey: "content" });
-	assert.deepEqual(detectRequest(composeBody([{ type: "text", text: "你好" }])), { mode: "compose", contentKey: "body" });
+test("detectRequest：Siri 对话是 chat，正文放在 content；写作工具区分撰写、校对、改写、总结并提取 client_tools", () => {
+	const chat = detectRequest(chatRequest);
+	assert.deepEqual([chat.mode, chat.contentKey, chat.writingTask, chat.hasRefinements], ["chat", "content", "chat", false]);
+	const compose = detectRequest(composeBody([{ type: "text", text: "你好" }]));
+	assert.deepEqual([compose.mode, compose.contentKey, compose.writingTask, compose.hasRefinements], ["compose", "body", "compose", true]);
+	assert.equal(compose.clientTools[0].name, "RequestUserInfoTool");
+	assert.ok(compose.clientTools[0].parameters.properties.question, "真实抓包里不带 parameters 时自动补全默认 schema");
+
+	for (const [group, task, hasRef] of [
+		["proofread_default", "proofread", false],
+		["rewrite_friendly", "rewrite", false],
+		["summarize_table", "summarize", false],
+	]) {
+		const res = detectRequest({ configuration: { response_configuration_group_id: group }, response_format: { json_schema: { content_property: "body", schema: { properties: { body: { type: "string" } } } } } });
+		assert.deepEqual([res.mode, res.contentKey, res.writingTask, res.hasRefinements], ["compose", "body", task, hasRef], group);
+	}
 });
 
-test("detectRequest：两个信号（group id 和 content_property）有一个指向撰写就算撰写；都没有就是 chat", () => {
-	assert.deepEqual(detectRequest({ configuration: { response_configuration_group_id: "compose_none" } }), { mode: "compose", contentKey: "body" }, "只有 group id");
-	assert.deepEqual(detectRequest({ configuration: { response_configuration_group_id: "COMPOSE_formal" } }), { mode: "compose", contentKey: "body" }, "group id 不分大小写，后缀随便");
-	assert.deepEqual(detectRequest({ response_format: { json_schema: { content_property: "body" } } }), { mode: "compose", contentKey: "body" }, "只有 content_property");
-	assert.deepEqual(detectRequest({ response_format: { json_schema: { content_property: "text" } } }), { mode: "compose", contentKey: "text" }, "正文放在别的键里，就用那个键");
-	assert.deepEqual(detectRequest({ configuration: { response_configuration_group_id: "compose_none" }, response_format: { json_schema: { content_property: "article" } } }), { mode: "compose", contentKey: "article" });
+test("detectRequest：两个信号（group id 和 content_property）有一个指向写作工具就算 compose；都没有就是 chat", () => {
+	const pick = res => ({ mode: res.mode, contentKey: res.contentKey });
+	assert.deepEqual(pick(detectRequest({ configuration: { response_configuration_group_id: "compose_none" } })), { mode: "compose", contentKey: "body" }, "只有 group id");
+	assert.deepEqual(pick(detectRequest({ configuration: { response_configuration_group_id: "COMPOSE_formal" } })), { mode: "compose", contentKey: "body" }, "group id 不分大小写，后缀随便");
+	assert.deepEqual(pick(detectRequest({ response_format: { json_schema: { content_property: "body" } } })), { mode: "compose", contentKey: "body" }, "只有 content_property");
+	assert.deepEqual(pick(detectRequest({ response_format: { json_schema: { content_property: "text" } } })), { mode: "compose", contentKey: "text" }, "正文放在别的键里，就用那个键");
+	assert.deepEqual(pick(detectRequest({ configuration: { response_configuration_group_id: "compose_none" }, response_format: { json_schema: { content_property: "article" } } })), { mode: "compose", contentKey: "article" });
 	for (const body of [undefined, null, {}, [], "text", 5, { configuration: {} }, { response_format: { json_schema: { content_property: "" } } }, { response_format: { json_schema: { content_property: 7 } } }, { configuration: { response_configuration_group_id: 7 } }]) {
-		assert.deepEqual(detectRequest(body), { mode: "chat", contentKey: "content" }, JSON.stringify(body));
+		assert.deepEqual(pick(detectRequest(body)), { mode: "chat", contentKey: "content" }, JSON.stringify(body));
 	}
-	assert.deepEqual(detectRequest({ configuration: { response_configuration_group_id: "siri.compose" } }), { mode: "chat", contentKey: "content" }, "只看 group id 的开头");
+	assert.deepEqual(pick(detectRequest({ configuration: { response_configuration_group_id: "siri.compose" } })), { mode: "chat", contentKey: "content" }, "只看 group id 的开头");
 });
 
 test("parseSiriRequest：写作工具里是打字输入的要求，clean 为 false 时一个字都不改；默认仍然清理唤起说法", () => {
@@ -119,7 +133,12 @@ test("buildComposeBody：引号、反斜杠、换行、emoji 都能正确转义�
 	for (const frame of frames.filter(f => f.event.endsWith("text.value.delta"))) assert.ok(!/[\ud800-\udbff]$|^[\udc00-\udfff]/.test(frame.data[frame.event].delta));
 });
 
-test("buildComposeBody：正文是空的也能生成合法的 JSON；放正文的键可以换", () => {
+test("buildComposeBody：正文是空的也能生成合法的 JSON；放正文的键可以换；支持无 refinements 子模式与来源卡片；支持写作工具配图", () => {
 	assert.deepEqual(joinDeltas(parseFrames(buildComposeBody({ text: "", refinements: ["", "", ""], continueUrl: "https://x.test" }))).json, { body: "", refinements: ["", "", ""] });
 	assert.deepEqual(joinDeltas(parseFrames(buildComposeBody({ text: "内容", refinements: ["甲"], continueUrl: "https://x.test", contentKey: "article" }))).json, { article: "内容", refinements: ["甲"] });
+	assert.deepEqual(joinDeltas(parseFrames(buildComposeBody({ text: "校对完成", hasRefinements: false, continueUrl: "https://x.test" }))).json, { body: "校对完成" });
+	const withCite = parseFrames(buildComposeBody({ text: "参考", refinements: ["甲", "乙", "丙"], annotations: [{ type: "url_citation", url_citation: { index: 0, title: "来源", url: "https://a.test" } }], continueUrl: "https://x.test" }));
+	assert.equal(withCite.filter(f => f.event.endsWith("annotations[].added")).length, 1);
+	const imgFrames = parseFrames(buildSiriImageBody({ url: "https://img.test/a.png", width: 512, height: 512, prompt: "card", caption: "邀请函配图", contentKey: "body", refinements: ["换色调", "更简洁", "加文字"], continueUrl: "https://x.test" }));
+	assert.deepEqual(joinDeltas(imgFrames).json, { body: "邀请函配图", refinements: ["换色调", "更简洁", "加文字"] });
 });

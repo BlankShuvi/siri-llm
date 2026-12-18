@@ -8,7 +8,7 @@ import { IMAGE_HOST, IMAGE_PATH, SIRI_HOST } from "../src/constants.mjs";
 import { MAX_IMAGE_BYTES } from "../src/image.mjs";
 import { run } from "../src/main.mjs";
 import { run as serveImage } from "../src/serve-image.mjs";
-import { DEEPSEEK_WEB_TOOLS, GEMINI_WEB_TOOLS, RESPONSES_WEB_TOOLS } from "../src/providers.mjs";
+import { ANTHROPIC_WEB_FETCH_BETA, ANTHROPIC_WEB_FETCH_TOOL, ANTHROPIC_WEB_TOOLS, DEEPSEEK_WEB_TOOLS, GEMINI_URL_TOOL, GEMINI_WEB_TOOLS, RESPONSES_WEB_TOOLS } from "../src/providers.mjs";
 import { IMAGE_GONE, IMAGE_NOTICE, SIRI_VISION_MODEL_ID } from "../src/siri.mjs";
 import { DEFAULT_VISION_PROMPT, noVisionText } from "../src/vision.mjs";
 import { AGENTS, argString, composeBody, fakeJpeg, fakePng, joinDeltas, parseFrames, reply, siriBody, startFakeProvider, startUpstream, visionBody } from "./helpers.mjs";
@@ -719,7 +719,7 @@ const writeAsk = (text, extra) => composeBody([{ type: "text", text }], extra);
 const COMPOSED = "尊敬的老板：\n我想请假一天，谢谢。\n@@@\n改成更简短的版本\n换成更正式的语气\n改成要点列表";
 const COMPOSED_BODY = "尊敬的老板：\n我想请假一天，谢谢。";
 
-test("创作请求：按写作工具要的格式返回（body + 三条 refinements）；模型拿到创作提示词 + 输出格式要求 + 当前时间", async t => {
+test("创作请求：按写作工具要的格式返回（body + 三条 refinements）；模型拿到创作提示词 + 输出格式要求 + 当前时间，并传递 RequestUserInfoTool", async t => {
 	const up = await startUpstream((_, res) => reply(res, openaiReply(COMPOSED)));
 	t.after(() => up.close());
 	surge.reset();
@@ -729,9 +729,14 @@ test("创作请求：按写作工具要的格式返回（body + 三条 refinemen
 	assert.equal(frames.at(-1).event, "session.response.done");
 
 	const [req] = up.requests;
-	expectSystem(req.body.messages[0].content, composeSystem(DEFAULT_COMPOSE_PROMPT));
+	assert.ok(req.body.messages[0].content.startsWith(composeSystem(DEFAULT_COMPOSE_PROMPT)));
+	assert.match(req.body.messages[0].content, /RequestUserInfoTool/);
 	assert.deepEqual(req.body.messages[1], { role: "user", content: "写一封给老板的请假邮件" });
-	assert.ok(!("tools" in req.body), "创作不带任何工具");
+	assert.deepEqual(
+		req.body.tools.map(t => t.function.name),
+		["RequestUserInfoTool"],
+		"真实抓包里写作工具声明了 RequestUserInfoTool 时一并透传给模型",
+	);
 
 	const saved = state();
 	assert.deepEqual([saved.ok, saved.last.feature, saved.last.kind, saved.last.chars], [1, "compose", "text", COMPOSED_BODY.length]);
@@ -772,15 +777,24 @@ test("创作请求：自定义的创作提示词换掉内置的，输出格式�
 	expectSystem(up.requests[1].body.messages[0].content, "对话用的提示词");
 });
 
-test("创作请求不画图：配了画图服务商也不带 generate_image 工具，模型回答直接当正文", async t => {
-	const up = await startFakeProvider({ chat: () => ({ body: openaiReply(COMPOSED) }) });
+test("创作请求支持配图：配了画图服务商时带上 generate_image 工具，模型调用时返回图片与写作工具 JSON", async t => {
+	const png = fakePng(512, 512, 64);
+	const up = await startFakeProvider({
+		chat: req => (req.body.messages.at(-1).content.includes("画") ? { body: toolCall({ prompt: "a birthday card illustration", caption: "已生成生日贺卡配图" }) } : { body: openaiReply(COMPOSED) }),
+		image: () => ({ body: { data: [{ b64_json: bytesToBase64(png) }] } }),
+	});
 	t.after(() => up.close());
 	surge.reset();
 	const args = relayArgs(up, { ImageProvider: "relay", ImageModel: "img" });
-	assert.equal((await trigger({ args, body: writeAsk("画一只猫") })).json.body, COMPOSED_BODY);
-	assert.ok(!("tools" in up.requests[0].body));
-	await trigger({ args, body: ask("你好") });
-	assert.equal(up.requests[1].body.tools[0].function.name, "generate_image", "对话照样带画图工具");
+	const drew = await trigger({ args, body: writeAsk("画一张生日贺卡配图") });
+	assert.deepEqual(drew.json, { body: "已生成生日贺卡配图", refinements: DEFAULT_REFINEMENTS });
+	assert.ok(imageUrlOf(drew.frames).startsWith(`https://${IMAGE_HOST}${IMAGE_PATH}`));
+	assert.deepEqual(
+		up.requests[0].body.tools.map(t => t.function.name),
+		["generate_image", "RequestUserInfoTool"],
+	);
+	const plain = await trigger({ args, body: writeAsk("写请假条") });
+	assert.equal(plain.json.body, COMPOSED_BODY);
 });
 
 test("创作请求出错（上游报错 / 没配好 / 模型没写内容）：错误说明放在 body 里，refinements 是三个空字符串，状态记为失败并标明是创作", async t => {
@@ -1321,11 +1335,13 @@ test("联网搜索与画图自动切换（DeepSeek / Gemini）：首轮由模型
 	assert.deepEqual(citationsIn(t3.frames), [{ index: 0, title: "科技新闻", url: "https://news.example/ai" }]);
 });
 
-test("联网工具给 Siri 对话和视觉智能（写作工具不带）；不支持的型号不带；上游拒收 tools 时自动降级重试", async t => {
+test("联网工具给 Siri 对话、视觉智能与写作工具「撰写」（校对/改写/总结不带）；不支持的型号不带；上游拒收 tools 时自动降级重试", async t => {
 	const up = await startUpstream((req, res) => {
 		if (req.body.tools && JSON.stringify(req.body.messages).includes("拒收测试")) return reply(res, { error: { message: "Unsupported parameter: tools" } }, 400);
 		if (req.body.tools && Array.isArray(req.body.messages[1].content)) return reply(res, WEB_ANSWER);
-		return reply(res, openaiReply(req.body.messages[1].content.includes?.("写") ? COMPOSED : "正常回答"));
+		if (req.body.tools?.some(t => t.type === "deepseek_web_search")) return reply(res, WEB_ANSWER);
+		if (req.body.tools?.some(t => t.function?.name === "search_web") && String(req.body.messages[1].content).includes("新闻")) return reply(res, toolCall({ query: "新闻" }, "search_web"));
+		return reply(res, openaiReply(String(req.body.messages[1].content).includes("写") ? COMPOSED : "正常回答"));
 	});
 	t.after(async () => {
 		surge.route = url => url;
@@ -1338,8 +1354,13 @@ test("联网工具给 Siri 对话和视觉智能（写作工具不带）；不�
 	await trigger({ args: { ...args, DeepSeekModel: "deepseek-v4-pro" } });
 	assert.equal("tools" in up.requests[0].body, false, "deepseek-v4-pro 文档里没有联网工具");
 
-	await trigger({ args, body: writeAsk("写个请假条") });
-	assert.equal("tools" in up.requests[1].body, false, "写作工具不联网");
+	const proofread = {
+		configuration: { response_configuration_group_id: "proofread_default" },
+		response_format: { json_schema: { content_property: "body", schema: { properties: { body: { type: "string" } } } } },
+		input: [{ type: "message", message: { role: "user", content: [{ type: "text", text: "请校对这句话" }] } }],
+	};
+	await trigger({ args, headers: { "user-agent": AGENTS.compose }, body: proofread });
+	assert.equal("tools" in up.requests[1].body, false, "校对等非撰写写作子任务不联网");
 
 	const vision = await trigger({ args, headers: { "user-agent": AGENTS.vision }, body: visionBody([IMG]) });
 	assert.deepEqual(up.requests[2].body.tools, DEEPSEEK_WEB_TOOLS, "视觉智能开启联网后带联网工具");
@@ -1448,4 +1469,210 @@ test("联网搜索（Claude）和画图并存：管理员关了联网搜索（40
 		up.requests.map(req => toolNames(req.body)),
 		[["generate_image", "web_search_20250305"], ["generate_image"]],
 	);
+});
+
+// ---------- 文档/PDF、指定网页阅读、写作工具全功能与视觉智能改图 ----------
+
+test("文档与 PDF 附件（Siri 与写作工具）：内联 PDF 透传、纯文本附件自动解码全模型可用、追问保留文档、拒收时给排错提示", async t => {
+	const pdfBytes = Buffer.from("%PDF-1.7\nreport");
+	const pdfB64 = bytesToBase64(pdfBytes);
+	const txtB64 = bytesToBase64(Buffer.from("第一季度营收增长 20%", "utf8"));
+	const up = await startUpstream((req, res) => {
+		if (req.url === "/remote.pdf") {
+			res.writeHead(200, { "content-type": "application/pdf" });
+			return res.end(pdfBytes);
+		}
+		if (req.url.includes(":generateContent")) {
+			return reply(res, { candidates: [{ content: { parts: [{ text: "PDF 摘要完成" }] }, finishReason: "STOP" }] });
+		}
+		if (JSON.stringify(req.body).includes("拒收文档")) return reply(res, { error: { message: "Unsupported input_file pdf" } }, 400);
+		return reply(res, openaiReply("已读文本附件：营收增长 20%"));
+	});
+	t.after(async () => {
+		surge.route = url => url;
+		await up.close();
+	});
+	surge.reset();
+	surge.route = url => url.replace("https://generativelanguage.googleapis.com", up.url);
+
+	// 1. Gemini 接收远程 PDF 并在追问时保留该 PDF
+	const gemArgs = { Provider: "gemini", GeminiKey: "AIza-doc" };
+	const first = await trigger({ args: gemArgs, body: siriBody([{ type: "file_url", url: `${up.url}/remote.pdf`, filename: "q1.pdf" }, { type: "text", text: "总结这份报告" }]) });
+	assert.equal(first.json.content, "PDF 摘要完成");
+	const gemReq1 = up.requests.find(r => r.url.includes(":generateContent"));
+	assert.deepEqual(gemReq1.body.contents[0].parts[0], { inlineData: { mimeType: "application/pdf", data: pdfB64 } });
+	await trigger({ args: gemArgs, url: FOLLOW_UP(created(first.frames)), body: followUp("第二页讲了什么") });
+	const gemReq2 = up.requests.filter(r => r.url.includes(":generateContent"))[1];
+	assert.deepEqual(gemReq2.body.contents[0].parts[0], { inlineData: { mimeType: "application/pdf", data: pdfB64 } }, "追问时保留前文 PDF");
+
+	// 2. 纯文本附件自动解码为文本块，OpenAI Chat / DeepSeek 等全模型都能直接读
+	const txtReply = await trigger({ args: relayArgs(up), body: siriBody([{ type: "file", file: { filename: "q1.txt", file_data: `data:text/plain;base64,${txtB64}` } }, { type: "text", text: "提炼重点" }]) });
+	assert.equal(txtReply.json.content, "已读文本附件：营收增长 20%");
+	const chatReq = up.requests.find(r => r.url.endsWith("/chat/completions"));
+	assert.match(chatReq.body.messages[1].content, /\[文件：q1\.txt\]\n第一季度营收增长 20%/);
+
+	// 3. 上游拒收二进制文件时给出明确换模型提示
+	const bad = await trigger({ args: relayArgs(up), body: siriBody([{ type: "file", file: { filename: "x.pdf", file_data: `data:application/pdf;base64,${pdfB64}` } }, { type: "text", text: "拒收文档" }]) });
+	assert.match(bad.json.content, /不支持这类文件附件，可改用 Gemini、Claude 或 ChatGPT/);
+});
+
+test("指定网页链接阅读：Gemini url_context（含单项降级）、Claude web_fetch（含 beta 头）与关闭联网时的客户端按需抓取", async t => {
+	let rejectUrlContext = false;
+	const up = await startUpstream((req, res) => {
+		if (req.method === "GET" && req.url === "/post") {
+			res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+			return res.end("<html><head><title>客户端抓页</title></head><body><article>这是文章正文细节。</article></body></html>");
+		}
+		if (req.url.includes(":generateContent")) {
+			if (rejectUrlContext && req.body.tools?.some(t => "url_context" in t)) return reply(res, { error: { message: "url_context is not supported for this model" } }, 400);
+			return reply(res, {
+				candidates: [
+					{
+						content: { parts: [{ text: "Gemini 已读网页" }] },
+						finishReason: "STOP",
+						urlContextMetadata: { urlMetadata: [{ retrievedUrl: "https://docs.example/a", urlRetrievalStatus: "URL_RETRIEVAL_STATUS_SUCCESS" }] },
+					},
+				],
+			});
+		}
+		if (req.url.endsWith("/messages")) {
+			return reply(res, {
+				content: [
+					{ type: "web_fetch_tool_result", content: { type: "web_fetch_result", url: "https://docs.example/b", content: { title: "Claude 读页" } } },
+					{ type: "text", text: "Claude 已读网页" },
+				],
+			});
+		}
+		return reply(res, openaiReply("关闭联网也能读网页"));
+	});
+	t.after(async () => {
+		surge.route = url => url;
+		await up.close();
+	});
+	surge.reset();
+	surge.route = url => url.replace("https://generativelanguage.googleapis.com", up.url).replace("https://api.anthropic.com", up.url);
+
+	// 1. Gemini 开联网且消息含 URL：附加 url_context 并输出 urlContextMetadata 引用卡片
+	const gemOk = await trigger({ args: { Provider: "gemini", GeminiKey: "AIza-u", WebSearch: "1" }, body: ask("总结 https://docs.example/a") });
+	assert.equal(gemOk.json.content, "Gemini 已读网页");
+	assert.deepEqual(up.requests[0].body.tools, [...GEMINI_WEB_TOOLS, GEMINI_URL_TOOL]);
+	assert.deepEqual(citationsIn(gemOk.frames), [{ index: 0, title: "https://docs.example/a", url: "https://docs.example/a" }]);
+
+	// 2. Gemini 上游拒收 url_context 时仅剥离 url_context、保留 google_search 重试
+	rejectUrlContext = true;
+	const gemFallback = await trigger({ args: { Provider: "gemini", GeminiKey: "AIza-u", WebSearch: "1" }, body: ask("总结 https://docs.example/a") });
+	assert.equal(gemFallback.json.content, "Gemini 已读网页");
+	assert.deepEqual(up.requests[2].body.tools, GEMINI_WEB_TOOLS, "仅去掉 url_context，保留 google_search");
+
+	// 3. Claude 开联网且消息含 URL：附加 web_fetch_20250910 和 anthropic-beta 头，解析 web_fetch_tool_result
+	const claudeRes = await trigger({ args: { Provider: "claude", ClaudeKey: "sk-ant-u", WebSearch: "1" }, body: ask("读一下 https://docs.example/b") });
+	assert.equal(claudeRes.json.content, "Claude 已读网页");
+	const claudeReq = up.requests.find(r => r.url.endsWith("/messages"));
+	assert.deepEqual(claudeReq.body.tools, [...ANTHROPIC_WEB_TOOLS, ANTHROPIC_WEB_FETCH_TOOL]);
+	assert.equal(claudeReq.headers["anthropic-beta"], ANTHROPIC_WEB_FETCH_BETA);
+	assert.deepEqual(citationsIn(claudeRes.frames), [{ index: 0, title: "Claude 读页", url: "https://docs.example/b" }]);
+
+	// 4. 关闭联网（或普通 OpenAI 中转）：自动抓取具体 URL 网页正文注入上下文并附来源卡片，且不把整页 HTML 写进持久化会话
+	const localRes = await trigger({ args: relayArgs(up), body: ask(`帮我总结 ${up.url}/post`) });
+	assert.equal(localRes.json.content, "关闭联网也能读网页");
+	const chatReq = up.requests.find(r => r.url.endsWith("/chat/completions"));
+	assert.match(chatReq.body.messages[1].content, /\[网页内容：客户端抓页/);
+	assert.match(chatReq.body.messages[1].content, /这是文章正文细节/);
+	assert.deepEqual(citationsIn(localRes.frames), [{ index: 0, title: "客户端抓页", url: `${up.url}/post` }]);
+	assert.ok(!surge.store.get("SiriLLMSessions").includes("这是文章正文细节"), "临时抓取的网页正文不污染本地会话存储");
+});
+
+test("写作工具全功能：RequestUserInfoTool 反问补全、撰写联网带来源卡片、校对/改写/总结子任务精确适配", async t => {
+	const up = await startUpstream((req, res) => {
+		const text = JSON.stringify(req.body.messages ?? req.body.input);
+		if (text.includes("帮我写封邮件")) {
+			return reply(res, toolCall({ question: "请问收件人是谁，主题是什么？", options: ["给老板请假", "给客户报价", "给同事同步进度"] }, "RequestUserInfoTool"));
+		}
+		if (text.includes("新闻稿")) {
+			return reply(res, {
+				output: [
+					{
+						type: "message",
+						role: "assistant",
+						content: [{ type: "output_text", text: "最新 AI 发布速报\n@@@\n更正式\n更简短\n加数据", annotations: [{ type: "url_citation", url: "https://news.example/release", title: "官方公告" }] }],
+					},
+				],
+			});
+		}
+		return reply(res, openaiReply("已修正错别字的正式文本。"));
+	});
+	t.after(() => up.close());
+	surge.reset();
+
+	// 1. 撰写触发 RequestUserInfoTool：返回澄清问题正文与 3 个可直接点选的 refinements 选项
+	const asked = await trigger({ args: relayArgs(up), headers: { "user-agent": AGENTS.compose }, body: writeAsk("帮我写封邮件") });
+	assert.deepEqual(asked.json, { body: "请问收件人是谁，主题是什么？", refinements: ["给老板请假", "给客户报价", "给同事同步进度"] });
+
+	// 2. 撰写开启联网（Responses）：带 web_search 并返回来源卡片
+	const grounded = await trigger({ args: relayArgs(up, { RelayFormat: "responses", WebSearch: "1" }), headers: { "user-agent": AGENTS.compose }, body: writeAsk("写一篇今天的新闻稿") });
+	assert.equal(grounded.json.body, "最新 AI 发布速报");
+	assert.deepEqual(citationsIn(grounded.frames), [{ index: 0, title: "官方公告", url: "https://news.example/release" }]);
+
+	// 3. 校对 / 改写子任务：不带工具、不套撰写 @@@ 提示词、按无 refinements schema 返回单键 JSON
+	const rewriteBody = {
+		configuration: { response_configuration_group_id: "rewrite_professional" },
+		response_format: { json_schema: { content_property: "body", schema: { properties: { body: { type: "string" } }, required: ["body"] } } },
+		input: [{ type: "message", message: { role: "user", content: [{ type: "text", text: "明天不去了哈" }] } }],
+	};
+	const rewritten = await trigger({ args: relayArgs(up, { ImageProvider: "relay", ImageModel: "img", WebSearch: "1" }), headers: { "user-agent": AGENTS.compose }, body: rewriteBody });
+	assert.deepEqual(rewritten.json, { body: "已修正错别字的正式文本。" });
+	const rwReq = up.requests.at(-1);
+	assert.equal("tools" in rwReq.body, false, "改写子任务不带画图和联网工具");
+	assert.match(rwReq.body.messages[0].content, /专业、正式/);
+	assert.equal(rwReq.body.messages[0].content.includes("@@@"), false);
+});
+
+test("视觉智能直接改图与远程图片 URL：纯拍照不带画图工具，追问/带话支持直接改图并连续改图", async t => {
+	const cameraPng = fakePng(320, 240, 20);
+	const edited1 = bytesToBase64(fakeJpeg(400, 300));
+	const edited2 = bytesToBase64(fakeJpeg(400, 300));
+	let drawCount = 0;
+	const up = await startUpstream((req, res) => {
+		if (req.method === "GET" && req.url === "/camera.png") {
+			res.writeHead(200, { "content-type": "image/png" });
+			return res.end(Buffer.from(cameraPng));
+		}
+		if (req.url.includes("gemini-nano-banana")) {
+			drawCount++;
+			return reply(res, { candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/jpeg", data: drawCount === 1 ? edited1 : edited2 } }] } }] });
+		}
+		const last = String(req.body.messages.at(-1).content);
+		if (last.includes("北欧风")) return reply(res, toolCall({ prompt: "nordic interior", caption: "已改成北欧风效果图" }));
+		if (last.includes("暖光")) return reply(res, toolCall({ prompt: "warm lighting", caption: "已调成暖光氛围", use_input_images: true }));
+		return reply(res, openaiReply("这是一间现代风格客厅。"));
+	});
+	t.after(async () => {
+		surge.route = url => url;
+		await up.close();
+	});
+	surge.reset();
+	surge.route = url => url.replace("https://generativelanguage.googleapis.com", up.url);
+	const args = relayArgs(up, { ImageProvider: "gemini", GeminiKey: "AIza-v" });
+	const headers = { "user-agent": AGENTS.vision };
+
+	// 1. 首次视觉智能（远程图片 URL，无文字）：自动下载转 base64 识图，且不带 generate_image
+	const snap = await trigger({ args, headers, body: visionBody([{ type: "image_url", image_url: { url: `${up.url}/camera.png` } }]) });
+	assert.equal(snap.json.content, "这是一间现代风格客厅。");
+	const snapChat = up.requests.find(r => r.url.endsWith("/chat/completions"));
+	assert.equal("tools" in snapChat.body, false, "纯拍照识图不带画图工具");
+	assert.match(snapChat.body.messages[1].content[0].image_url.url, /^data:image\/png;base64,/);
+
+	// 2. 视觉智能追问要求改图（即使模型省略 use_input_images，也默认带上相机原图改图）
+	const sid = created(snap.frames);
+	const edit1 = await trigger({ args, headers, url: FOLLOW_UP(sid), body: visionBody([{ type: "text", text: "帮我改成北欧风" }], { previous_choice_id: choiceOf(snap.frames) }) });
+	assert.equal(edit1.json.content, "已改成北欧风效果图");
+	assert.ok(imageUrlOf(edit1.frames).startsWith(`https://${IMAGE_HOST}${IMAGE_PATH}`));
+	const draw1 = up.requests.find(r => r.url.includes("gemini-nano-banana"));
+	assert.equal(draw1.body.contents[0].parts[0].inlineData.data, bytesToBase64(cameraPng), "改图自动带回相机拍摄的远程图");
+
+	// 3. 视觉智能继续追问连续改图：自动带上一轮生成图
+	const edit2 = await trigger({ args, headers, url: FOLLOW_UP(sid), body: visionBody([{ type: "text", text: "把灯光调成暖光" }], { previous_choice_id: choiceOf(edit1.frames) }) });
+	assert.equal(edit2.json.content, "已调成暖光氛围");
+	const draw2 = up.requests.filter(r => r.url.includes("gemini-nano-banana"))[1];
+	assert.equal(draw2.body.contents[0].parts[0].inlineData.data, edited1, "连续改图带回上一轮生成图");
 });
