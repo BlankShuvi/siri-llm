@@ -19,15 +19,17 @@ const COMPOSE_MAYBE_DIVIDER = /^[\s*_`>-]*@*[\s*_`-]*$/;
 
 /**
  * 逐块解析标准 SSE（text/event-stream）字节流，跨 TCP 分包、兼容 CRLF 与多行 data。
+ * 显式监听 signal 中止（Cloudflare Workers 中 abort fetch 信号不一定打断已锁定的 reader.read()）。
  * @param {ReadableStream<Uint8Array>} readable 上游 response.body
  * @param {(event:{event:string,data:string}) => (void|Promise<void>)} onEvent 每条完整 SSE 事件回调
- * @param {{maxBuffer?:number}} [options] 缓冲区上限
+ * @param {{maxBuffer?:number,signal?:AbortSignal}} [options] 缓冲区上限与中止信号
  * @returns {Promise<void>}
  */
-export async function parseSSEStream(readable, onEvent, { maxBuffer = MAX_SSE_BUFFER } = {}) {
+export async function parseSSEStream(readable, onEvent, { maxBuffer = MAX_SSE_BUFFER, signal } = {}) {
 	const reader = readable.getReader();
 	const decoder = new TextDecoder("utf-8");
 	let buffer = "";
+	const abortError = () => (signal?.reason instanceof Error ? signal.reason : new Error(typeof signal?.reason === "string" && signal.reason ? signal.reason : "请求超时"));
 
 	const emitBlock = async block => {
 		let event = "";
@@ -62,9 +64,25 @@ export async function parseSSEStream(readable, onEvent, { maxBuffer = MAX_SSE_BU
 		}
 	};
 
+	let onAbort;
+	const aborted = signal
+		? new Promise((_, reject) => {
+				if (signal.aborted) return reject(abortError());
+				onAbort = () => {
+					const err = abortError();
+					reject(err);
+					reader.cancel(err).catch(() => {});
+				};
+				signal.addEventListener("abort", onAbort, { once: true });
+			})
+		: null;
+	aborted?.catch(() => {});
+
 	try {
 		while (true) {
-			const { value, done } = await reader.read();
+			if (signal?.aborted) throw abortError();
+			const { value, done } = await (aborted ? Promise.race([reader.read(), aborted]) : reader.read());
+			if (signal?.aborted) throw abortError();
 			if (done) break;
 			buffer += decoder.decode(value, { stream: true });
 			if (buffer.length > maxBuffer) throw new UpstreamError("上游流式响应异常过长，已中止。");
@@ -73,6 +91,7 @@ export async function parseSSEStream(readable, onEvent, { maxBuffer = MAX_SSE_BU
 		buffer += decoder.decode();
 		await drain(true);
 	} finally {
+		if (onAbort) signal.removeEventListener("abort", onAbort);
 		reader.releaseLock();
 	}
 }

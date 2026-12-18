@@ -167,17 +167,23 @@ export function createDOStore(namespace) {
 		name: "durable-object",
 		async getText(key) {
 			const res = await stubFor(key).fetch(urlFor("text"));
-			return res.status === 200 ? res.text() : null;
+			if (res.status === 200) return res.text();
+			res.body?.cancel?.().catch(() => {});
+			return null;
 		},
 		async putText(key, value, ttlSec) {
-			await stubFor(key).fetch(urlFor("text", ttlSec), { method: "PUT", body: value });
+			const res = await stubFor(key).fetch(urlFor("text", ttlSec), { method: "PUT", body: value });
+			res.body?.cancel?.().catch(() => {});
 		},
 		async getBytes(key) {
 			const res = await stubFor(key).fetch(urlFor("bytes"));
-			return res.status === 200 ? new Uint8Array(await res.arrayBuffer()) : null;
+			if (res.status === 200) return new Uint8Array(await res.arrayBuffer());
+			res.body?.cancel?.().catch(() => {});
+			return null;
 		},
 		async putBytes(key, value, ttlSec) {
-			await stubFor(key).fetch(urlFor("bytes", ttlSec), { method: "PUT", body: value });
+			const res = await stubFor(key).fetch(urlFor("bytes", ttlSec), { method: "PUT", body: value });
+			res.body?.cancel?.().catch(() => {});
 		},
 	};
 }

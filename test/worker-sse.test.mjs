@@ -23,6 +23,11 @@ test("parseSSEStream：跨分包、CRLF、多行 data、注释与 [DONE] 解析�
 	]);
 
 	await assert.rejects(() => parseSSEStream(toStream(["data: " + "a".repeat(200)]), () => {}, { maxBuffer: 64 }), /异常过长/);
+
+	const ctrl = new AbortController();
+	const hanging = new ReadableStream({ start() {} });
+	setTimeout(() => ctrl.abort(new Error("请求超时")), 15);
+	await assert.rejects(() => parseSSEStream(hanging, () => {}, { signal: ctrl.signal }), /请求超时/);
 });
 
 test("createUpstreamParser：OpenAI Chat / Responses / Anthropic / Gemini 文本、流式工具调用与引用解析", () => {
