@@ -313,7 +313,11 @@ async function probeStreamHealth({ url, token, policy, timeout }) {
 			...(policy && { policy }),
 		});
 	} catch (error) {
-		return { ok: false, ms: Date.now() - started, error: `连不上流式服务：${failureText(error)}` };
+		const raw = failureText(error);
+		const msg = /handshake failure|TLSError|SSL handshake|0A000410/i.test(raw)
+			? "TLS 握手失败：首次开通 workers.dev 证书约需 1-3 分钟生效，请稍后重试；也请确认 *.workers.dev 已走美/日/新代理节点且 CF 邮箱已验证。"
+			: `连不上流式服务：${raw}`;
+		return { ok: false, ms: Date.now() - started, error: msg };
 	}
 	const ms = Date.now() - started;
 	if (response.status === 401 || response.status === 403) return { ok: false, ms, error: `流式令牌不对（HTTP ${response.status}）。` };
