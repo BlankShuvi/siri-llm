@@ -603,6 +603,12 @@ test("粗分片平滑微切片与中途超时优雅封口（不出现空白卡�
 				});
 				return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
 			}
+			if (text.includes("空白测试")) {
+				return new Response(sseChunk({ choices: [{ delta: { content: "   \n\n  " } }] }) + "data: [DONE]\n\n", {
+					status: 200,
+					headers: { "Content-Type": "text/event-stream" },
+				});
+			}
 			return new Response(sseChunk({ choices: [{ delta: { content: longChunk } }] }) + "data: [DONE]\n\n", {
 				status: 200,
 				headers: { "Content-Type": "text/event-stream" },
@@ -631,4 +637,9 @@ test("粗分片平滑微切片与中途超时优雅封口（不出现空白卡�
 	const sid = framesTimeout.find(f => f.event === "session.created").data["session.created"].id;
 	await new Promise(r => setTimeout(r, 20));
 	assert.ok(await store.getText(`sess:${sid}`), "中断前已生成内容应写入加密会话以便续写");
+
+	// 3) 上游只返回纯空白时不误开空卡片，而是明确报「模型没有返回内容」
+	const fwdBlank = await runBundle(surge, "SiriLLM.request.js", { argument: arg, body: siriBody([{ type: "text", text: "空白测试" }]) });
+	const resBlank = await proxyForward(fwdBlank);
+	assert.match(joinDeltas(parseFrames(resBlank.text)).json.content, /模型没有返回内容/);
 });
