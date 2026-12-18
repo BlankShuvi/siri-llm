@@ -568,3 +568,53 @@ test("端到端流式：Gemini 原生流式、toolsExclusive 路由联网切换�
 	assert.equal(editReq.body.images.length, 1);
 	assert.ok(editReq.body.images[0].image_url.startsWith("data:image/png;base64,"));
 });
+
+test("粗分片平滑微切片与中途超时优雅封口（不出现空白卡片，并保存已生成前文）", async t => {
+	const longChunk = "这是一段模拟 Gemini 一次性返回的大块正文内容，用来验证平滑微切片是否会拆成多帧。".repeat(3);
+	const store = createMemoryStore();
+	const worker = await startNodeWorker({
+		port: 0,
+		store,
+		fetchImpl: async (url, init) => {
+			const body = JSON.parse(init.body);
+			const text = JSON.stringify(body);
+			if (text.includes("超时测试")) {
+				// 先吐出一小段再故意触发上游中止，模拟长文超时中断
+				const stream = new ReadableStream({
+					start(controller) {
+						const enc = new TextEncoder();
+						controller.enqueue(enc.encode(sseChunk({ choices: [{ delta: { content: "已经生成的前半段内容。" } }] })));
+						setTimeout(() => controller.error(new Error("This operation was aborted")), 20);
+					},
+				});
+				return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+			}
+			return new Response(sseChunk({ choices: [{ delta: { content: longChunk } }] }) + "data: [DONE]\n\n", {
+				status: 200,
+				headers: { "Content-Type": "text/event-stream" },
+			});
+		},
+	});
+	t.after(() => worker.close());
+
+	const surge = createSurge();
+	const arg = argString({ Provider: "relay", RelayURL: "https://mock.test/v1", RelayModel: "m", RelayKey: "k", StreamURL: worker.url });
+
+	// 1) 单帧 120+ 字粗分片被拆成多帧平滑流出且拼接结果完整
+	const fwdSmooth = await runBundle(surge, "SiriLLM.request.js", { argument: arg, body: siriBody([{ type: "text", text: "写一段话" }]) });
+	const resSmooth = await proxyForward(fwdSmooth);
+	const smoothJoined = joinDeltas(parseFrames(resSmooth.text));
+	assert.equal(smoothJoined.json.content, longChunk);
+	assert.ok(smoothJoined.count >= 8, `大块正文应拆成多帧微切片（实际 ${smoothJoined.count} 帧）`);
+
+	// 2) 中途超时优雅补齐 JSON 封口与提示，并保存已生成内容供追问续写
+	const fwdTimeout = await runBundle(surge, "SiriLLM.request.js", { argument: arg, body: siriBody([{ type: "text", text: "超时测试" }]) });
+	const resTimeout = await proxyForward(fwdTimeout);
+	const framesTimeout = parseFrames(resTimeout.text);
+	const timeoutJoined = joinDeltas(framesTimeout);
+	assert.match(timeoutJoined.json.content, /^已经生成的前半段内容。\n\n\[流式中断：请求超时/);
+	assert.equal(framesTimeout.at(-1).event, "session.response.done", "超时中断仍须完整封口，避免 Siri 渲染空白卡片");
+	const sid = framesTimeout.find(f => f.event === "session.created").data["session.created"].id;
+	await new Promise(r => setTimeout(r, 20));
+	assert.ok(await store.getText(`sess:${sid}`), "中断前已生成内容应写入加密会话以便续写");
+});
