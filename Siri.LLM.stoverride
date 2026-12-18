@@ -144,8 +144,8 @@ arguments:
   EnableStream:
     type: switch
     title: '[流式] 启用流式输出'
-    description: '开启：填了流式地址时逐字输出；关闭：退回本地非流式'
-    default: true
+    description: '开启：通过自建 Worker 逐字输出（需填流式地址）；关闭：走本地非流式'
+    default: false
   StreamURL:
     type: input
     title: '[流式] 流式服务地址'
