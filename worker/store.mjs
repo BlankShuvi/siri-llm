@@ -1,14 +1,11 @@
 import { base64ToBytes, bytesToBase64 } from "../src/bytes.mjs";
-import { IMAGE_GONE } from "../src/siri.mjs";
+import { TASK_TTL_MS } from "../src/image-tasks.mjs";
+import { KEEP_MS } from "../src/session.mjs";
 
 /** 会话保留时间（秒）：与本地 session.mjs 一致（1 小时） */
-export const SESSION_TTL_SEC = 3600;
+export const SESSION_TTL_SEC = KEEP_MS / 1000;
 /** 临时图片保留时间（秒）：10 分钟足够 Siri 拉取和渲染 */
 export const IMAGE_TTL_SEC = 600;
-/** 单段会话最大保留条数、字数和照片字符上限（与 src/session.mjs 对齐） */
-const KEEP_MESSAGES = 24;
-const KEEP_CHARS = 24_000;
-const KEEP_PHOTO_CHARS = 2_400_000;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -66,22 +63,22 @@ export async function decryptJson(blob, hexKey) {
 	}
 }
 
-const charsOf = messages => messages.reduce((sum, message) => sum + message.parts.reduce((count, part) => count + (part.text?.length ?? 0), 0), 0);
-
-/** 裁剪单段会话的长度与照片总量，避免无界膨胀 */
-export function trimMessages(messages) {
-	let kept = messages.slice(-KEEP_MESSAGES);
-	while (kept.length && (kept[0].role !== "user" || charsOf(kept) > KEEP_CHARS)) kept = kept.slice(1);
-	let room = KEEP_PHOTO_CHARS;
-	return kept.reduceRight((acc, message) => {
-		const parts = message.parts.map(part => {
-			if (part.type !== "image") return part;
-			if ((part.data?.length ?? 0) > room) return { type: "text", text: IMAGE_GONE };
-			room -= part.data.length;
-			return part;
-		});
-		return [{ ...message, parts }, ...acc];
-	}, []);
+// 每台设备、每个绘图地址各存一条最新提交。查询只读，旧任务完成不会覆盖新提交。
+export function streamTasks(store, sessionKey, scope) {
+	const key = async () => "task:" + bytesToHex(new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(JSON.stringify([sessionKey, ...scope])))));
+	return {
+		async latest() {
+			const blob = await store.getText(await key());
+			return blob ? decryptJson(blob, sessionKey) : null;
+		},
+		async save(task) {
+			try {
+				await store.putText(await key(), await encryptJson(task, sessionKey), TASK_TTL_MS / 1000);
+			} catch {
+				throw new Error("绘图已提交，但 Worker 未能保存任务号。请到绘图服务查看任务 " + task.id);
+			}
+		},
+	};
 }
 
 /** 打包图片（`<mime>\n` + 原始字节），避免在存储里做 base64 膨胀 */
@@ -174,6 +171,7 @@ export function createDOStore(namespace) {
 		async putText(key, value, ttlSec) {
 			const res = await stubFor(key).fetch(urlFor("text", ttlSec), { method: "PUT", body: value });
 			res.body?.cancel?.().catch(() => {});
+			if (!res.ok) throw new Error("Worker 存储写入失败");
 		},
 		async getBytes(key) {
 			const res = await stubFor(key).fetch(urlFor("bytes"));
@@ -184,6 +182,7 @@ export function createDOStore(namespace) {
 		async putBytes(key, value, ttlSec) {
 			const res = await stubFor(key).fetch(urlFor("bytes", ttlSec), { method: "PUT", body: value });
 			res.body?.cancel?.().catch(() => {});
+			if (!res.ok) throw new Error("Worker 存储写入失败");
 		},
 	};
 }

@@ -692,7 +692,8 @@ export function client(boot) {
 				rows.push(selectRow({ title: "绘图协议", name: "ImageProtocol", options: [{ value: "sync", label: "同步" }, { value: "sub2api", label: "异步 · Sub2API" }], after: renderPage }));
 				if (val("ImageProtocol") === "sub2api") {
 					rows.push(selectRow({ title: "自动轮询", name: "ImageWait", options: ["0", "10", "20", "40"].map(value => ({ value, label: value === "0" ? "仅提交" : value + " 秒" })), after: renderPage }));
-					rows.push(h("p", { class: "hint" }, "提交后可说「查看刚才的图片」。仅保留最近 5 个任务，最长 24 小时。"));
+					rows.push(h("p", { class: "hint" }, "提交后可说「查看刚才的图片」。本机存 5 个任务，流式存最新 1 个，最长 24 小时。"));
+					if (view.config.stream?.enabled) rows.push(actionRow(linkButton("取回流式任务", () => runDraw(undefined, true))));
 					for (const task of view.imageTasks ?? []) {
 						const state = { completed: "已完成", processing: "已提交", failed: "已失败" }[task.status];
 						rows.push(row(grow(new Date(task.created).toLocaleString() + SEP + state), task.status === "failed" ? null : linkButton("取回", () => runDraw(task.id))));
@@ -1146,12 +1147,12 @@ export function client(boot) {
 		reloadStatus();
 	}
 
-	async function runDraw(taskId) {
+	async function runDraw(taskId, streamTask) {
 		if (ui.drawBusy) return;
 		ui.drawBusy = true;
 		ui.drawResult = null;
 		renderOne("image");
-		ui.drawResult = await api("draw", { values: draftWithImageThinking(), prompt: ui.drawText, taskId });
+		ui.drawResult = await api("draw", { values: draftWithImageThinking(), prompt: ui.drawText, taskId, streamTask });
 		if (ui.drawResult.tasks) view.imageTasks = ui.drawResult.tasks;
 		ui.drawBusy = false;
 		renderOne("image");

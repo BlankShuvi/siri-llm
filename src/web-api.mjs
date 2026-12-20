@@ -1,6 +1,7 @@
 import { describeAccount } from "./account.mjs";
 import { ARGUMENTS } from "./arguments.mjs";
 import { cachedBalance, getBalance, supportsBalance } from "./balance.mjs";
+import { secondsLeft } from "./budget.mjs";
 import { bytesToBase64 } from "./bytes.mjs";
 import { deployCloudflareWorker, readCfToken, saveCfToken } from "./cf-deploy.mjs";
 import { DEFAULT_COMPOSE_PROMPT } from "./compose.mjs";
@@ -10,7 +11,7 @@ import { CUSTOM_FIELDS, FORMATS, MAX_CUSTOM, TEMPLATES, customName, parseIds, pa
 import { $app, fetch } from "./deps.mjs";
 import { describeFeatures } from "./features.mjs";
 import { generateImage, inspectImage } from "./image.mjs";
-import { imageTasks, pendingText, runImageTask } from "./image-tasks.mjs";
+import { imageTasks, pendingText, runImageTask, taskScope, validTaskId } from "./image-tasks.mjs";
 import { failureText } from "./llm.mjs";
 import { isChatModel, listModelsWithMeta } from "./models.mjs";
 import { describeEntry, describeTest } from "./panel.mjs";
@@ -18,7 +19,7 @@ import { DEFAULT_PROVIDER, PROVIDERS, resolveProviderName } from "./providers.mj
 import { clearSettings, loadArgs, readSettings, saveSettings } from "./settings.mjs";
 import { SETTING_NAMES, isSettingName, normalizeValues } from "./settings-rules.mjs";
 import { readState, recordTest, resetStats } from "./state.mjs";
-import { canStream } from "./stream.mjs";
+import { canStream, streamSessionKey } from "./stream.mjs";
 import { testModel } from "./test-model.mjs";
 import { THINKING_CATALOG } from "./thinking.mjs";
 import { isGeminiURL, normalizeStreamURL } from "./urls.mjs";
@@ -280,12 +281,28 @@ async function models({ values, target }) {
 	}
 }
 
+// 仅在用户点「取回流式任务」时读取任务号，再由本机按当前服务地址查询，不发送绘图密钥。
+async function latestStreamTask(image, policy) {
+	const stream = resolveStreamConfig(loadArgs());
+	if (!image.protocol || !canStream({ stream })) throw new Error("请先启用流式和异步绘图。");
+	const response = await fetch({
+		url: stream.url + "/v1/image-task", method: "POST", timeout: WAIT.stream,
+		headers: { "Content-Type": "application/json", Authorization: "Bearer " + stream.token },
+		body: JSON.stringify({ sessionKey: streamSessionKey(), scope: taskScope(image) }),
+		...(policy && { policy }),
+	});
+	if (response.status !== 200) throw new Error("读取流式任务失败，HTTP " + response.status);
+	const { task } = JSON.parse(response.body);
+	if (!validTaskId(task?.id)) throw new Error("当前服务没有可取回的流式任务。");
+	return { id: task.id, created: task.created };
+}
+
 /**
  * 用草稿里的设置画一张图（测试绘图）。
  * @param {{values?:object,prompt?:string}} body values 是草稿；prompt 是画图的描述，不填就画一只小企鹅
  * @returns {Promise<object>} { ok, label, model, ms, mime, width, height, size, b64 | error }
  */
-async function draw({ values, prompt, taskId }) {
+async function draw({ values, prompt, taskId, streamTask }) {
 	const args = draftArgs(values);
 	const image = resolveImageConfig(args);
 	if (!image) return { ok: false, error: "还没有选绘图的服务商。" };
@@ -294,9 +311,10 @@ async function draw({ values, prompt, taskId }) {
 	const started = Date.now();
 	const base = { label: image.label, model: image.model };
 	try {
-		const options = { timeout: WAIT.draw, policy: args.Policy };
+		const existing = streamTask ? await latestStreamTask(image, args.Policy) : undefined;
+		const options = { timeout: streamTask ? secondsLeft(started, WAIT.draw) : WAIT.draw, policy: args.Policy };
 		if (taskId !== undefined && !image.protocol) throw new Error("请先选择原来的异步绘图协议。");
-		const bytes = image.protocol ? await runImageTask(image, { ...options, prompt: text, id: taskId }) : await generateImage(image, text, options);
+		const bytes = image.protocol ? await runImageTask(image, { ...options, prompt: text, id: taskId, existing }) : await generateImage(image, text, options);
 		if (!bytes) return { ok: true, pending: true, message: pendingText, tasks: imageTasks(image) };
 		// 和 Siri 里画图走同样的检查，面板上能看到的才是真正能用的
 		const info = inspectImage(bytes);

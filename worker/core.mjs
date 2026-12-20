@@ -1,13 +1,16 @@
 import { secondsLeft } from "../src/budget.mjs";
-import { base64ToBytes, bytesToBase64, randomHex } from "../src/bytes.mjs";
+import { bytesToBase64, randomHex } from "../src/bytes.mjs";
+import { MIN_SECONDS, askWithTools, converse } from "../src/chat.mjs";
 import { BLANK_REFINEMENTS, splitCompose } from "../src/compose.mjs";
-import { IMAGE_HOST, IMAGE_PATH, STREAM_PROTOCOL_VERSION, USER_AGENT } from "../src/constants.mjs";
-import { IMAGE_TOOL, MAX_EDIT_IMAGES, MAX_IMAGE_BYTES, buildImageRequest, canEditImages, inspectImage, parseImageResponse } from "../src/image.mjs";
-import { SEARCH_TOOL, UpstreamError, buildRequest, errorMessage, failureText, imageRejected, parseResponse, toolsRejected } from "../src/llm.mjs";
-import { IMAGE_GONE, SIRI_VISION_MODEL_ID, createSiriEnvelope, createSiriImageResponse, createSiriResponse, splitText, stripImages, userText } from "../src/siri.mjs";
+import { IMAGE_HOST, IMAGE_PATH, STREAM_PROTOCOL_VERSION } from "../src/constants.mjs";
+import { IMAGE_TOOL, MAX_IMAGE_BYTES, inspectImage, renderImage } from "../src/image.mjs";
+import { processImageTask, taskScope, validTaskId } from "../src/image-tasks.mjs";
+import { UpstreamError, buildRequest, errorMessage, imageRejected, parseResponse, sendWithRetry } from "../src/llm.mjs";
+import { trimMessages } from "../src/session.mjs";
+import { IMAGE_GONE, SIRI_VISION_MODEL_ID, createSiriEnvelope, createSiriImageResponse, createSiriResponse, splitText, stripImages } from "../src/siri.mjs";
 import { visionSummary } from "../src/vision.mjs";
 import { createComposeSplitter, createThinkFilter, createUpstreamParser, parseSSEStream } from "./sse.mjs";
-import { IMAGE_TTL_SEC, SESSION_TTL_SEC, createMemoryStore, decryptJson, encryptJson, packImage, trimMessages, unpackImage } from "./store.mjs";
+import { IMAGE_TTL_SEC, SESSION_TTL_SEC, createMemoryStore, decryptJson, encryptJson, packImage, streamTasks, unpackImage } from "./store.mjs";
 
 const SSE_HEADERS = { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no" };
 const JSON_HEADERS = { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" };
@@ -15,9 +18,6 @@ const JSON_HEADERS = { "Content-Type": "application/json; charset=utf-8", "Cache
 export const MAX_ENVELOPE_BYTES = 10 * 1024 * 1024;
 /** 单次流式保存正文字符上限（防超长流占用内存） */
 const MAX_SAVED_REPLY_CHARS = 32_000;
-/** 剩余时间低于该秒数不再发起重试或画图 */
-const MIN_SECONDS = 5;
-const MIN_RETRY_SECONDS = 10;
 /** 给代理往返与 siri.finish() 留出安全余量，避免客户端先于 Worker 硬切导致空白卡片 */
 const TIMEOUT_GRACE_SEC = 6;
 /** 上游思考/联网静默期定时发 SSE 注释保活，防止代理空闲断开 */
@@ -26,8 +26,6 @@ const KEEPALIVE_MS = 8000;
 const SMOOTH_THRESHOLD = 16;
 const SMOOTH_MAX_SLICES = 10;
 const SMOOTH_GAP_MS = 16;
-const BUSY_PAUSE_MS = 1000;
-const DROPPED = /\bEOF\b|connection reset|broken pipe|socket hang up|stream closed|unexpected end/i;
 const encoder = new TextEncoder();
 
 const lines = (...parts) => parts.filter(Boolean).join("\n");
@@ -71,139 +69,53 @@ const pause = ms =>
 		timer.unref?.();
 	});
 
-/** 发起上游请求：断流或 503 且剩余时间足够时重发一次；非流式返回时由调用方负责或响应结束后释放超时器 */
-async function fetchUpstream(fetchImpl, req, { left, signal, keepSignal = false }) {
-	const runOnce = async () => {
-		const gate = createTimeoutAbort(signal, left());
-		try {
-			const res = await fetchImpl(req.url, {
-				method: req.method ?? "POST",
-				headers: req.headers,
-				...(req.body !== undefined && { body: req.body }),
-				signal: gate.signal,
-			});
-			if (keepSignal && res.ok) return { res, signal: gate.signal, clear: gate.clear };
-			gate.clear();
-			return { res, signal: gate.signal, clear: () => {} };
-		} catch (error) {
-			gate.clear();
-			throw error;
-		}
-	};
-	let out;
+/** 无 Content-Length 的分块请求也按实际字节数限流，超限立即关闭读端。 */
+async function readBytes(response, limit, signal) {
+	const reader = response.body?.getReader();
+	if (!reader) return new Uint8Array();
+	const cancel = () => reader.cancel().catch(() => {});
+	const chunks = [];
+	let size = 0;
+	signal?.addEventListener("abort", cancel, { once: true });
 	try {
-		out = await runOnce();
-	} catch (error) {
-		if (signal?.aborted || !DROPPED.test(failureText(error)) || left() < MIN_RETRY_SECONDS) throw error;
-		out = await runOnce();
+		while (true) {
+			signal?.throwIfAborted();
+			const { value, done } = await reader.read();
+			signal?.throwIfAborted();
+			if (done) break;
+			size += value.byteLength;
+			if (size > limit) throw new UpstreamError("请求或响应过大。", 413);
+			chunks.push(value);
+		}
+	} finally {
+		cancel();
+		reader.releaseLock();
+		signal?.removeEventListener("abort", cancel);
 	}
-	if (out.res.status !== 503 || left() < MIN_RETRY_SECONDS || signal?.aborted) return out;
-	out.clear();
-	await out.res.body?.cancel?.().catch(() => {});
-	await pause(BUSY_PAUSE_MS);
-	return runOnce();
+	if (chunks.length === 1) return chunks[0];
+	const bytes = new Uint8Array(size);
+	let offset = 0;
+	for (const chunk of chunks) {
+		bytes.set(chunk, offset);
+		offset += chunk.length;
+	}
+	return bytes;
 }
 
-/**
- * 发起流式对话请求：在拿到上游 200 之前自动处理工具被拒降级（联网+画图 -> 只留画图 -> 纯对话）。
- * @returns {Promise<{res:Response,clear:()=>void}>} 上游 2xx 响应及超时器清理函数
- */
-async function openUpstreamStream(fetchImpl, llm, messages, { tools, serverTools, left, signal }) {
-	const steps = [{ tools, serverTools }];
-	if (tools && serverTools) steps.push({ tools });
-	if (tools || serverTools) steps.push({});
+const readText = async (res, limit, signal) => new TextDecoder().decode(await readBytes(res, limit, signal));
 
-	for (const [index, step] of steps.entries()) {
-		const req = buildRequest(llm, llm.system, messages, { tools: step.tools, serverTools: step.serverTools, stream: true });
-		let out;
-		try {
-			out = await fetchUpstream(fetchImpl, req, { left, signal, keepSignal: true });
-		} catch (error) {
-			throw new UpstreamError(`连不上模型服务：${failureText(error)}`);
-		}
-		if (out.res.ok) return out;
-		const text = await out.res.text().catch(() => "");
-		const error = new UpstreamError(`上游返回 ${out.res.status}：${errorMessage(text)}`, out.res.status);
-		if (index === steps.length - 1 || !toolsRejected(error) || left() < MIN_SECONDS || signal?.aborted) throw error;
-	}
-}
-
-/** 从对话里找最近一条带照片或已生成图片引用的消息，供连续改图使用（从 Worker 存储按 id 异步读回） */
-async function resolveSourceImages(messages, store) {
-	for (let index = messages.length - 1; index >= 0; index--) {
-		const resolved = [];
-		for (const part of messages[index].parts) {
-			if (resolved.length >= MAX_EDIT_IMAGES) break;
-			if (part.type === "image") {
-				resolved.push({ mime: part.mime, data: part.data });
-			} else if (part.type === "image_ref" && part.id) {
-				const packed = await store.getBytes(`img:${part.id}`).catch(() => null);
-				const image = packed ? unpackImage(packed) : null;
-				if (image) resolved.push({ mime: image.mime || part.mime, data: bytesToBase64(image.bytes) });
-			}
-		}
-		if (resolved.length > 0) return resolved;
-	}
-	return [];
-}
-
-/** 调用画图或改图接口并把图片字节存进 Worker 缓存，返回 Siri 可用的千问 OSS 形态网址 */
-async function runImageDraw(fetchImpl, store, imageCfg, messages, call, replyText, { left, signal }) {
-	const prompt = String(call.arguments?.prompt ?? "").trim() || userText(messages);
-	const caption = String(call.arguments?.caption ?? "").trim() || replyText.trim() || prompt;
-	const fail = reason => ({ ok: false, text: lines("画图失败", `绘图：${imageCfg.label} · ${imageCfg.model}`, `原因：${reason}`), prompt, caption });
-	if (!prompt) return fail("模型没有给出画图的描述。");
-	if (left() < MIN_SECONDS) return fail("等待时间不够了，请把 Timeout 调大一些。");
-
-	const hasLatestPhoto = Boolean(messages.at(-1)?.parts.some(part => part.type === "image"));
-	const hasPrevGenerated = Boolean(messages.at(-2)?.role === "assistant" && messages.at(-2)?.parts.some(part => part.type === "image_ref"));
-	const useInput = call.arguments?.use_input_images === true || (call.arguments?.use_input_images !== false && (hasLatestPhoto || hasPrevGenerated) && canEditImages(imageCfg));
-	const images = useInput ? await resolveSourceImages(messages, store) : [];
-
-	const requestOne = async cfg => {
-		const req = buildImageRequest(cfg, prompt, images);
-		let res;
-		try {
-			({ res } = await fetchUpstream(fetchImpl, req, { left, signal }));
-		} catch (error) {
-			throw new UpstreamError(`连不上画图服务：${failureText(error)}`);
-		}
-		return parseImageResponse(res.status, await res.text(), res.headers.get("content-type") ?? "");
-	};
-
+/** 绘图 POST 只发一次。下载和任务查询也受客户端取消、剩余时间、字节上限约束。 */
+async function imageRequest(fetchImpl, signal, { url, method, headers, body, timeout, "binary-mode": binary }) {
+	if (timeout < 1 || signal.aborted) throw new UpstreamError("请求已取消或超时。");
+	const gate = createTimeoutAbort(signal, timeout);
 	try {
-		let result;
-		try {
-			result = await requestOne(imageCfg);
-		} catch (error) {
-			const optional = (imageCfg.optionalExtra ?? []).filter(key => key in (imageCfg.extra ?? {}));
-			if (optional.length === 0 || ![400, 422].includes(error.status) || left() < MIN_SECONDS) throw error;
-			const extra = Object.fromEntries(Object.entries(imageCfg.extra).filter(([key]) => !optional.includes(key)));
-			result = await requestOne({ ...imageCfg, extra });
-		}
-
-		let bytes;
-		if (result.b64) {
-			bytes = base64ToBytes(result.b64);
-		} else {
-			let res;
-			try {
-				({ res } = await fetchUpstream(fetchImpl, { url: result.url, method: "GET", headers: { Accept: "image/*", "User-Agent": USER_AGENT } }, { left, signal }));
-			} catch (error) {
-				throw new UpstreamError(`下载图片失败：${failureText(error)}`);
-			}
-			if (!res.ok) throw new UpstreamError(`下载图片失败：HTTP ${res.status}`, res.status);
-			const len = Number(res.headers.get("content-length") || 0);
-			if (len > MAX_IMAGE_BYTES) throw new UpstreamError("上游返回的图片太大，超过了允许的上限。");
-			bytes = new Uint8Array(await res.arrayBuffer());
-		}
-		if (bytes.length === 0) throw new UpstreamError("上游返回的图片是空的。");
-		const info = inspectImage(bytes);
-		const id = randomHex(32);
-		await store.putBytes(`img:${id}`, packImage(info.mime, bytes), IMAGE_TTL_SEC);
-		return { ok: true, prompt, caption, image: { id, mime: info.mime, url: `https://${IMAGE_HOST}${IMAGE_PATH}${id}.${info.ext}`, width: info.width, height: info.height } };
-	} catch (error) {
-		return fail(reasonOf(error));
+		const res = await fetchImpl(url, { method, headers, body, signal: gate.signal, redirect: "manual" });
+		const data = binary
+			? { bodyBytes: await readBytes(res, MAX_IMAGE_BYTES, gate.signal) }
+			: { body: await readText(res, MAX_IMAGE_BYTES * 4 / 3 + 65536, gate.signal) };
+		return { status: res.status, headers: Object.fromEntries(res.headers), ...data };
+	} finally {
+		gate.clear();
 	}
 }
 
@@ -215,15 +127,15 @@ async function runImageDraw(fetchImpl, store, imageCfg, messages, call, replyTex
 export function createWorkerHandler({ store: defaultStore = createMemoryStore(), token: defaultToken = "", region: defaultRegion = "", fetchImpl = globalThis.fetch } = {}) {
 	return async function handle(request, ctx = {}) {
 		const store = ctx.store ?? defaultStore;
-		const expectedToken = ctx.token ?? defaultToken;
+		const expectedToken = (ctx.token ?? defaultToken).trim();
 		const region = ctx.region ?? defaultRegion;
 		const waitUntil = typeof ctx.waitUntil === "function" ? p => ctx.waitUntil(p) : p => p.catch(() => {});
 
-		if (!expectedToken.trim()) {
+		if (!expectedToken) {
 			return new Response(JSON.stringify({ ok: false, error: "STREAM_TOKEN is required" }), { status: 503, headers: JSON_HEADERS });
 		}
 		const auth = request.headers.get("authorization") ?? "";
-		if (!safeEqual(auth, "Bearer " + expectedToken.trim())) {
+		if (!safeEqual(auth, "Bearer " + expectedToken)) {
 			return new Response(JSON.stringify({ ok: false, error: "Unauthorized" }), { status: 401, headers: JSON_HEADERS });
 		}
 
@@ -242,7 +154,7 @@ export function createWorkerHandler({ store: defaultStore = createMemoryStore(),
 			return new Response(image.bytes, { status: 200, headers: { "Content-Type": image.mime, "Cache-Control": `private, max-age=${IMAGE_TTL_SEC}` } });
 		}
 
-		if (request.method !== "POST" || pathname !== "/v1/stream") {
+		if (request.method !== "POST" || !["/v1/stream", "/v1/image-task"].includes(pathname)) {
 			return new Response(JSON.stringify({ ok: false, error: "Not Found" }), { status: 404, headers: JSON_HEADERS });
 		}
 
@@ -250,31 +162,30 @@ export function createWorkerHandler({ store: defaultStore = createMemoryStore(),
 		if (contentLength > MAX_ENVELOPE_BYTES) {
 			return new Response(JSON.stringify({ ok: false, error: "Payload Too Large" }), { status: 413, headers: JSON_HEADERS });
 		}
-		const rawBody = await request.text();
-		if (rawBody.length > MAX_ENVELOPE_BYTES) {
-			return new Response(JSON.stringify({ ok: false, error: "Payload Too Large" }), { status: 413, headers: JSON_HEADERS });
-		}
-
 		let env;
 		try {
-			env = JSON.parse(rawBody);
-		} catch {
-			return new Response(JSON.stringify({ ok: false, error: "Invalid JSON" }), { status: 400, headers: JSON_HEADERS });
+			env = JSON.parse(await readText(request, pathname === "/v1/image-task" ? 8192 : MAX_ENVELOPE_BYTES, request.signal));
+		} catch (error) {
+			const large = error.status === 413;
+			return new Response(JSON.stringify({ ok: false, error: large ? "Payload Too Large" : "Invalid JSON" }), { status: large ? 413 : 400, headers: JSON_HEADERS });
 		}
-		if (!env || env.v !== STREAM_PROTOCOL_VERSION || !env.llm?.baseURL || !env.llm?.model || !Array.isArray(env.messages)) {
+		if (!/^[0-9a-f]{64}$/.test(env?.sessionKey)) return new Response("Invalid session key", { status: 400 });
+		if (pathname === "/v1/image-task") {
+			if (!Array.isArray(env.scope) || env.scope.length !== 3 || !env.scope.every(value => typeof value === "string")) return new Response("Invalid task scope", { status: 400 });
+			const task = await streamTasks(store, env.sessionKey, env.scope).latest();
+			return new Response(JSON.stringify({ task }), { headers: JSON_HEADERS });
+		}
+		if (env.v !== STREAM_PROTOCOL_VERSION || typeof env.nowLine !== "string" || !env.llm?.baseURL || !env.llm?.model || !Array.isArray(env.messages)) {
 			return new Response(JSON.stringify({ ok: false, error: "Invalid Stream Envelope" }), { status: 400, headers: JSON_HEADERS });
 		}
 
-		const { feature = "chat", mode = "chat", contentKey = "content", session, sessionKey = "", hasHistory = false, continueUrl = "https://m.qianwen.com/", summary = "对话", llm, image } = env;
+		const { feature = "chat", mode = "chat", contentKey = "content", session, sessionKey, hasHistory = false, continueUrl = "https://m.qianwen.com/", summary = "对话", llm, image } = env;
 		const timeoutSec = Math.min(110, Math.max(10, Number(env.timeout) || 60));
 		const streamBudget = Math.max(8, timeoutSec - TIMEOUT_GRACE_SEC);
 		const started = Date.now();
 		const left = () => secondsLeft(started, streamBudget);
 
-		const canDraw = feature === "chat" && image?.ok === true;
-		const split = Boolean(canDraw && llm.toolsExclusive && llm.serverTools);
-		const tools = canDraw ? (split ? [IMAGE_TOOL, SEARCH_TOOL] : [IMAGE_TOOL]) : undefined;
-		const serverTools = feature === "chat" ? (split ? undefined : llm.serverTools) : feature === "vision" ? llm.serverTools : undefined;
+		if (image?.protocol && (!image.baseURL || ![0, 10, 20, 40].includes(image.pollSeconds))) return new Response("Invalid image protocol", { status: 400 });
 
 		const { readable, writable } = new TransformStream();
 		const writer = writable.getWriter();
@@ -302,8 +213,6 @@ export function createWorkerHandler({ store: defaultStore = createMemoryStore(),
 			const shell = createSiriEnvelope({ continueUrl, session });
 			const modelEnd = feature === "vision" ? SIRI_VISION_MODEL_ID : undefined;
 			let messages = env.messages;
-			let upstream = null;
-			let clearUpstreamTimer = () => {};
 			let siri = null;
 			let savedText = "";
 			const keepalive = setInterval(() => {
@@ -319,13 +228,12 @@ export function createWorkerHandler({ store: defaultStore = createMemoryStore(),
 					siri = createSiriResponse({ contentKey, model: modelEnd, shell });
 					await send(siri.start({ opened: true }));
 				}
-				if (savedText.length < MAX_SAVED_REPLY_CHARS) savedText += body;
-				const chars = Array.from(body);
-				if (chars.length <= SMOOTH_THRESHOLD || left() < MIN_SECONDS) {
+				savedText += body.slice(0, Math.max(0, MAX_SAVED_REPLY_CHARS - savedText.length));
+				if (body.length <= SMOOTH_THRESHOLD || left() < MIN_SECONDS) {
 					await send(siri.delta(body));
 					return;
 				}
-				const step = Math.max(12, Math.ceil(chars.length / SMOOTH_MAX_SLICES));
+				const step = Math.max(12, Math.ceil(body.length / SMOOTH_MAX_SLICES));
 				const parts = splitText(body, step);
 				for (let i = 0; i < parts.length; i++) {
 					if (closed || abort.signal.aborted) return;
@@ -341,7 +249,7 @@ export function createWorkerHandler({ store: defaultStore = createMemoryStore(),
 			};
 
 			const remember = (replyText, imageRef = null) => {
-				if (!session?.id || !sessionKey || !replyText) return;
+				if (!session?.id || !replyText) return;
 				const talk = llm.vision ? messages : stripImages(messages, IMAGE_GONE);
 				const assistantParts = [{ type: "text", text: replyText.slice(0, MAX_SAVED_REPLY_CHARS) }];
 				if (imageRef?.id) assistantParts.push({ type: "image_ref", id: imageRef.id, mime: imageRef.mime });
@@ -353,11 +261,11 @@ export function createWorkerHandler({ store: defaultStore = createMemoryStore(),
 				);
 			};
 
-			const consumeStream = async (res, { holdToolText, isCompose, onText, signal }) => {
+			const consumeStream = async (res, { tools, isCompose, onText, signal }) => {
 				const ct = (res.headers.get("content-type") ?? "").toLowerCase();
 				if (ct.includes("application/json")) {
 					// 上游无视 stream:true 返回了完整 JSON：平稳兼容
-					const reply = parseResponse(res.status, await res.text(), ct);
+					const reply = parseResponse(res.status, await readText(res, MAX_ENVELOPE_BYTES, signal), ct);
 					const toolCalls = reply.toolCalls;
 					const annotations = reply.annotations ?? [];
 					if (isCompose) {
@@ -365,9 +273,9 @@ export function createWorkerHandler({ store: defaultStore = createMemoryStore(),
 						await onText(splitRes.body);
 						return { toolCalls, annotations, composeRefinements: splitRes.refinements };
 					}
-					const hasRoutedTool = holdToolText && toolCalls.some(item => item.name === IMAGE_TOOL.name || (split && item.name === SEARCH_TOOL.name));
+					const hasRoutedTool = tools && toolCalls.some(item => tools.some(tool => tool.name === item.name));
 					if (reply.text && !hasRoutedTool) await onText(reply.text);
-					else if (reply.text) savedText += reply.text;
+					else if (reply.text) savedText = reply.text.slice(0, MAX_SAVED_REPLY_CHARS);
 					return { toolCalls, annotations, composeRefinements: null };
 				}
 				if (!res.body) return { toolCalls: [], annotations: [], composeRefinements: null };
@@ -391,8 +299,8 @@ export function createWorkerHandler({ store: defaultStore = createMemoryStore(),
 						const { text, hasToolCall } = parser.feed(json);
 						if (!text) return;
 						// 已经确认进入画图或路由联网工具调用时，模型附带的文字仅作保留，不抢先发文本 item
-						if (hasToolCall && !siri && holdToolText) {
-							savedText += text;
+						if (hasToolCall && !siri && tools) {
+							savedText += text.slice(0, Math.max(0, MAX_SAVED_REPLY_CHARS - savedText.length));
 							return;
 						}
 						await pushVisible(text);
@@ -414,67 +322,81 @@ export function createWorkerHandler({ store: defaultStore = createMemoryStore(),
 			try {
 				await send(shell.opening());
 				// 追问且客户端未携带本地前文时，从加密短效存储取回历史上下文（3 秒上限，避免存储异常卡死）
-				if (session?.resumed && !hasHistory && session.id && sessionKey) {
+				if (session?.resumed && !hasHistory && session.id) {
 					const blob = await Promise.race([store.getText(`sess:${session.id}`).catch(() => null), pause(3000).then(() => null)]);
 					const recalled = blob ? await decryptJson(blob, sessionKey) : null;
 					if (Array.isArray(recalled) && recalled.length > 0) messages = [...recalled, ...messages];
 				}
 
-				let upstreamSignal;
-				({ res: upstream, signal: upstreamSignal, clear: clearUpstreamTimer } = await openUpstreamStream(fetchImpl, llm, messages, { tools, serverTools, left, signal: abort.signal }));
-				let { toolCalls, annotations, composeRefinements } = await consumeStream(upstream, {
-					holdToolText: Boolean(tools),
-					isCompose: mode === "compose",
-					onText: emitText,
-					signal: upstreamSignal,
-				});
-
-				const drawCall = canDraw ? toolCalls.find(item => item.name === IMAGE_TOOL.name) : null;
-				if (drawCall && !siri) {
-					const prompt = String(drawCall.arguments?.prompt ?? "").trim() || userText(messages);
-					const imgRes = createSiriImageResponse({ shell });
-					await send(imgRes.progress(prompt));
-					const drawn = await runImageDraw(fetchImpl, store, image, messages, drawCall, savedText, { left, signal: abort.signal });
-					if (drawn.ok) {
-						await send(imgRes.finish({ ...drawn.image, prompt: drawn.prompt, caption: drawn.caption, summary }));
-						remember(drawn.caption, drawn.image);
-					} else {
-						await emitError(drawn.text);
-					}
-					return;
-				}
-
-				if (split && toolCalls.some(item => item.name === SEARCH_TOOL.name)) {
-					clearUpstreamTimer();
-					clearUpstreamTimer = () => {};
-					if (left() < MIN_SECONDS) {
-						if (!siri) {
-							const fallback = savedText.trim();
-							if (fallback) await emitText(fallback);
-							else {
-								await emitError(failureTextOf(llm, "等待时间不够了，请把 Timeout 调大一些。"));
-								return;
-							}
+				const ask = async (input, { tools, serverTools, system = llm.system, timeout }) => {
+					const req = buildRequest(llm, system + "\n\n" + env.nowLine, input, { tools, serverTools, stream: true });
+					const gate = createTimeoutAbort(abort.signal, timeout);
+					try {
+						const sendRequest = ({ url, headers, body }) => fetchImpl(url, { method: "POST", headers, body, signal: gate.signal, redirect: "manual" });
+						const res = await sendWithRetry({ ...req, timeout }, sendRequest, { pause });
+						if (!res.ok) {
+							const error = errorMessage(await readText(res, 65536, gate.signal));
+							throw new UpstreamError("上游返回 " + res.status + "：" + error, res.status);
 						}
-					} else {
-						const searchLlm = llm.searchSystem ? { ...llm, system: llm.searchSystem } : llm;
-						({ res: upstream, signal: upstreamSignal, clear: clearUpstreamTimer } = await openUpstreamStream(fetchImpl, searchLlm, messages, { serverTools: llm.serverTools, left, signal: abort.signal }));
+						let separate = Boolean(siri);
 						if (!siri) savedText = "";
-						let needSep = Boolean(siri);
-						const second = await consumeStream(upstream, {
-							holdToolText: false,
-							isCompose: false,
-							signal: upstreamSignal,
+						const reply = await consumeStream(res, {
+							tools, isCompose: mode === "compose", signal: gate.signal,
 							onText: async text => {
-								if (needSep) {
-									needSep = false;
+								if (separate && text) {
 									await emitText("\n\n");
+									separate = false;
 								}
 								await emitText(text);
 							},
 						});
-						annotations = second.annotations;
+						// Siri 的首个 item 一旦以正文开头，就不能再切换成绘图卡片或触发一次用户看不到的付费出图。
+						if (siri) reply.toolCalls = reply.toolCalls.filter(call => call.name !== IMAGE_TOOL.name);
+						return { ...reply, text: savedText };
+					} finally {
+						gate.clear();
 					}
+				};
+				let annotations, composeRefinements;
+				if (feature === "chat") {
+					const imgRes = createSiriImageResponse({ shell });
+					const tasks = image?.protocol ? streamTasks(store, sessionKey, taskScope(image)) : null;
+					const requestImage = req => imageRequest(fetchImpl, abort.signal, { ...req, timeout: Math.min(req.timeout, left()) });
+					const result = await converse({ ...llm, image }, messages, {
+						ask, left,
+						generate: (cfg, prompt, options) => renderImage(cfg, prompt, { ...options, request: requestImage }),
+						runTask: (cfg, options) => processImageTask(cfg, { ...options, request: requestImage, save: tasks.save }),
+						async latest() {
+							const remote = await tasks.latest();
+							const local = env.localTask;
+							return validTaskId(local?.id) && (!remote || local.created > remote.created) ? { id: local.id, created: local.created } : remote;
+						},
+						load: async id => {
+							const packed = await store.getBytes("img:" + id);
+							const ref = packed && unpackImage(packed);
+							return ref && { mime: ref.mime, b64: bytesToBase64(ref.bytes) };
+						},
+						progress: prompt => send(imgRes.progress(prompt)),
+						publish: async bytes => {
+							const { mime, width, height, ext } = inspectImage(bytes);
+							const id = randomHex(32);
+							await store.putBytes("img:" + id, packImage(mime, bytes), IMAGE_TTL_SEC);
+							return { id, mime, width, height, url: "https://" + IMAGE_HOST + IMAGE_PATH + id + "." + ext };
+						},
+					});
+					if (!result.ok) return await emitError(result.text);
+					if (result.image) {
+						await send(imgRes.finish({ ...result.image, caption: result.text, summary }));
+						remember(result.text, result.image);
+						return;
+					}
+					if (!siri) {
+						savedText = "";
+						await emitText(result.text);
+					}
+					annotations = result.annotations;
+				} else {
+					({ annotations, composeRefinements } = await askWithTools(options => ask(messages, options), { serverTools: llm.serverTools }, left));
 				}
 
 				if (!siri) {
@@ -500,9 +422,7 @@ export function createWorkerHandler({ store: defaultStore = createMemoryStore(),
 			} finally {
 				closed = true;
 				clearInterval(keepalive);
-				clearUpstreamTimer();
 				request.signal?.removeEventListener("abort", onAbort);
-				upstream?.body?.cancel?.().catch(() => {});
 				await writer.close().catch(() => {});
 			}
 		})();

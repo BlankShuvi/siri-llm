@@ -204,6 +204,7 @@ Under "Model → Image" in the settings panel, pick a relay or custom provider. 
 
 - Auto polling can be 10, 20 (default), or 40 seconds, or "Submit only". It polls about every 2 seconds and still stays within this request's overall time limit. "Submit only" suits devices where Siri waits only briefly.
 - After a successful submit, the task ID is saved first. Later, say "查看刚才的图片" (show the image from just now) to Siri to fetch the latest task for the current service, or reopen the panel and fetch a specific task by time under "Model → Image". Fetching never regenerates the image. Download links returned by the server may expire even while the task is still valid.
+- In streaming mode the Worker keeps the latest encrypted task ID per device and image service for up to 24 hours. A new submission replaces the previous record. Use “取回流式任务” under Model → Image to retrieve it.
 - Up to 5 task records are kept on the device and ignored after 24 hours. Only tasks matching the current provider, API root URL, and protocol are shown. Task records do not store keys, prompts, images, or signed links. After changing the key, earlier tasks may no longer be fetchable.
 - A submit that never returned a task ID cannot be recovered. It is not retried automatically and does not fall back to the synchronous API, to avoid being billed twice. The async protocol does not change reference-photo permissions.
 

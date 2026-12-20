@@ -8,7 +8,7 @@ import "./surge-global.mjs";
 import { bundleOptions } from "../bundle-options.mjs";
 import { bytesToBase64 } from "../src/bytes.mjs";
 import { deployCloudflareWorker } from "../src/cf-deploy.mjs";
-import { IMAGE_HOST, IMAGE_PATH, SIRI_HOST } from "../src/constants.mjs";
+import { IMAGE_HOST, IMAGE_PATH, SIRI_HOST, STREAM_PROTOCOL_VERSION } from "../src/constants.mjs";
 import { readSettings } from "../src/settings.mjs";
 import { SIRI_VISION_MODEL_ID } from "../src/siri.mjs";
 import { normalizeStreamURL } from "../src/urls.mjs";
@@ -91,8 +91,8 @@ async function proxyForward(donePayload, method = "POST") {
 test("Worker 每个入口都要求令牌，未配置时不读存储、不访问上游", async () => {
 	const handle = createWorkerHandler({ fetchImpl: () => assert.fail("不应请求上游") });
 	assert.throws(() => startNodeWorker({ port: 0, token: " " }), /STREAM_TOKEN/);
-	for (const path of ["/", "/health", "/v1/stream", "/v1/images/" + "a".repeat(32) + ".png"]) {
-		const request = new Request("https://stream.test" + path, { method: path === "/v1/stream" ? "POST" : "GET" });
+	for (const path of ["/", "/health", "/v1/stream", "/v1/image-task", "/v1/images/" + "a".repeat(32) + ".png"]) {
+		const request = new Request("https://stream.test" + path, { method: ["/v1/stream", "/v1/image-task"].includes(path) ? "POST" : "GET" });
 		for (const token of ["", " "]) assert.equal((await handle(request, { token })).status, 503);
 		assert.equal((await handle(request, { token: "required" })).status, 401);
 	}
@@ -279,6 +279,64 @@ test("端到端流式画图：先吐进度事件，再经图片脚本透明转�
 	assert.ok(Buffer.from(await fetched.arrayBuffer()).equals(Buffer.from(png)));
 });
 
+test("流式中转改图和 Sub2API 共用地址授权，支持仅提交、跨会话及面板取回", async t => {
+	const png = fakePng(160, 120, 400);
+	let rejectSubmit = false;
+	const llm = await startStreamLLM(async (req, res) => {
+		res.setHeader("Content-Type", "application/json");
+		if (req.url.endsWith("/chat/completions")) {
+			const call = { name: "generate_image", arguments: '{"prompt":"sunset","caption":"日落","use_input_images":true}' };
+			return res.end(JSON.stringify({ choices: [{ message: { tool_calls: [{ type: "function", function: call }] } }] }));
+		}
+		if (req.url.endsWith("/edits/async")) {
+			if (rejectSubmit) {
+				res.writeHead(503);
+				return res.end("{}");
+			}
+			res.writeHead(202);
+			return res.end(JSON.stringify({ task_id: "task123", status: "processing" }));
+		}
+		const result = { data: [{ b64_json: bytesToBase64(png) }] };
+		res.end(JSON.stringify(req.method === "GET" ? { task_id: "task123", status: "completed", result } : result));
+	});
+	const token = "test-token";
+	const worker = await startNodeWorker({ port: 0, token });
+	t.after(() => Promise.all([llm.close(), worker.close()]));
+	const surge = createSurge();
+	const args = {
+		Provider: "relay", RelayURL: llm.url + "/v1", RelayModel: "chat", RelayKey: "relay-key", ImageProvider: "relay", ImageModel: "img",
+		StreamURL: worker.url, EnableStream: "1", StreamToken: token,
+	};
+	const draw = siriBody([{ type: "image_url", image_url: { url: "data:image/jpeg;base64,QUJD" } }, { type: "text", text: "改成日落" }]);
+	const retrieve = siriBody([{ type: "text", text: "查看刚才的图片" }]);
+	const ask = async (body, override = {}) => {
+		const fwd = await runBundle(surge, "SiriLLM.request.js", { argument: argString({ ...args, ...override }), body });
+		const frames = parseFrames((await proxyForward(fwd)).text);
+		return joinDeltas(frames).json.content;
+	};
+	assert.match(await ask(draw), /不支持改图/);
+	assert.equal(llm.requests.length, 1, "未授权不得发出改图请求");
+	args.ImageEditURL = args.RelayURL;
+	assert.equal(await ask(draw), "日落");
+	assert.equal(llm.requests.at(-1).url, "/v1/images/edits");
+	args.ImageProtocol = "sub2api";
+	args.ImageWait = "0";
+	assert.match(await ask(draw), /图片正在生成/);
+	assert.equal(llm.requests.at(-1).url, "/v1/images/edits/async");
+	assert.equal(llm.requests.at(-1).body.images[0].image_url, "data:image/jpeg;base64,QUJD");
+	assert.match(await ask(retrieve, { RelayURL: llm.url + "/other" }), /没有可取回/);
+	assert.equal(await ask(retrieve), "这是刚才的图片。");
+	const panel = await openPanel({ args, seed: () => globalSurge.store.set("SiriLLMStreamKey", surge.store.get("SiriLLMStreamKey")) });
+	panel.go("模型");
+	panel.button("取回流式任务").click();
+	await panel.settle();
+	assert.match(panel.section("绘图").querySelector(".result").textContent, /160×120/);
+	assert.deepEqual(llm.requests.slice(5).map(r => [r.method, r.url]), [["GET", "/v1/images/tasks/task123"], ["GET", "/v1/images/tasks/task123"]]);
+	rejectSubmit = true;
+	assert.match(await ask(draw), /异步绘图接口返回 HTTP 503/);
+	assert.deepEqual(llm.requests.slice(7).map(r => r.url), ["/v1/chat/completions", "/v1/images/edits/async"], "拒绝提交时不能重发或降级到同步绘图");
+});
+
 test("工具被拒降级、令牌校验、EnableStream=0 与 Quantumult X 自动退回本地非流式", async t => {
 	let attempts = 0;
 	const llm = await startStreamLLM(async (_, res) => {
@@ -334,7 +392,7 @@ test("设置面板「流式输出」卡片：默认关闭、保存后自动测�
 			return res.end(JSON.stringify({ ok: false }));
 		}
 		res.writeHead(200, { "Content-Type": "application/json" });
-		res.end(JSON.stringify({ ok: true, v: 1, region: "HKG", storage: "durable-object" }));
+		res.end(JSON.stringify({ ok: true, v: STREAM_PROTOCOL_VERSION, region: "HKG", storage: "durable-object" }));
 	});
 	t.after(() => mockHealth.close());
 
@@ -399,7 +457,7 @@ test("一键部署到 Cloudflare：自动查账号、开通子域、上传 Worke
 				return res.end("Bad Gateway");
 			}
 			res.writeHead(200, { "Content-Type": "application/json" });
-			return res.end(JSON.stringify({ ok: true, v: 1, region: "NRT", storage: "durable-object" }));
+			return res.end(JSON.stringify({ ok: true, v: STREAM_PROTOCOL_VERSION, region: "NRT", storage: "durable-object" }));
 		}
 		if (req.headers.authorization === "Bearer cf-ip-blocked-token-1234") {
 			res.writeHead(403, { "Content-Type": "application/json" });

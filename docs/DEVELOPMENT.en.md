@@ -33,6 +33,7 @@ E2E_PROVIDER=deepseek E2E_KEY=your-key E2E_WEB_SEARCH=1 node e2e.mjs "what tech 
 Directory:
 
 ```
+src/chat.mjs         Shared tool fallback, search routing, image generation and retrieval for both runtimes
 src/main.mjs          Chat script: parse Siri request → ask model → (generate image) → build Siri response
 src/account.mjs       Account-info script: build account name
 src/serve-image.mjs   Local image script: return stored image

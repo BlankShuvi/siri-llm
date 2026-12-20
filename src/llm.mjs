@@ -58,24 +58,30 @@ const MIN_RETRY_SECONDS = 10;
  * @param {(ms:number) => Promise<void>} [pause] 等待一会儿，供测试注入
  * @returns {Promise<object>} 响应
  */
-export async function fetchWithRetry(request, now = Date.now, pause = wait) {
+export function fetchWithRetry(request, now, pause) {
+	return sendWithRetry(request, fetch, { now, pause, info: log.info });
+}
+
+/** 统一控制重试次数和剩余时间，兼容代理响应和 Worker 的原生 Response。 */
+export async function sendWithRetry(request, send, { now = Date.now, pause = wait, info } = {}) {
 	const started = now();
 	const secondsLeft = () => Math.floor(((Number(request.timeout) || 0) * 1000 - (now() - started)) / 1000);
 	let response;
 	let left;
 	try {
-		response = await fetch(request);
+		response = await send(request);
 	} catch (error) {
 		left = secondsLeft();
 		if (!DROPPED.test(failureText(error)) || left < MIN_RETRY_SECONDS) throw error;
-		return fetch({ ...request, timeout: left });
+		return send({ ...request, timeout: left });
 	}
 	if (response.status !== BUSY_STATUS) return response;
 	left = secondsLeft();
 	if (left < MIN_RETRY_SECONDS) return response;
-	log.info(`上游回 ${BUSY_STATUS}（太忙），${BUSY_PAUSE_MS / 1000} 秒后重发一次`);
+	response.body?.cancel?.().catch(() => {});
+	info?.(`上游回 ${BUSY_STATUS}（太忙），${BUSY_PAUSE_MS / 1000} 秒后重发一次`);
 	await pause(BUSY_PAUSE_MS);
-	return fetch({ ...request, timeout: left - BUSY_PAUSE_MS / 1000 });
+	return send({ ...request, timeout: left - BUSY_PAUSE_MS / 1000 });
 }
 
 /**
@@ -213,13 +219,13 @@ function setTools(body, tools, serverTools, shape) {
 }
 
 /**
- * 按配置构造发给模型的请求（非流式：Surge 脚本只能等完整结果再一次性返回给 Siri）。
+ * 按配置构造发给模型的请求。仅 Worker 请求流式响应。
  * 接口格式有四种：openai（/chat/completions）、responses（/responses）、anthropic（/messages）、azure（Azure OpenAI 的部署地址）。
  * 自定义服务商里填的「额外请求头」「额外请求体参数」最后合并进去，同名的以用户填的为准。
  * @param {object} cfg resolveConfig 的成功结果
  * @param {string} system 系统提示词
  * @param {{role:string,parts:object[]}[]} messages 内部消息
- * @param {{maxTokens?:number,tools?:{name:string,description:string,parameters:object}[],serverTools?:object[]}} [options] maxTokens 覆盖 cfg.maxTokens；tools 是可以让模型调用的工具；serverTools 是服务商自己执行的工具（如 DeepSeek 联网搜索），原样放进 tools
+ * @param {{stream?:boolean,maxTokens?:number,tools?:{name:string,description:string,parameters:object}[],serverTools?:object[]}} [options] maxTokens 覆盖 cfg.maxTokens；tools 是可以让模型调用的工具；serverTools 是服务商自己执行的工具（如 DeepSeek 联网搜索），原样放进 tools
  * @returns {{url:string,headers:Record<string,string>,body:string}} 请求
  */
 export function buildRequest(cfg, system, messages, { maxTokens = cfg.maxTokens, tools, serverTools, stream = false } = {}) {

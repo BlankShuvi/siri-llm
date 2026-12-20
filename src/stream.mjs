@@ -1,9 +1,10 @@
 import { composeSystem } from "./compose.mjs";
-import { PROMPT_SEARCH, defaultSystemPrompt } from "./config.mjs";
+import { chatPrompts } from "./config.mjs";
 import { STREAM_PROTOCOL_VERSION } from "./constants.mjs";
 import { $app, Storage } from "./deps.mjs";
+import { imageTasks, isImageQuery } from "./image-tasks.mjs";
 import { describeNow } from "./now.mjs";
-import { deriveSummary, stripImages } from "./siri.mjs";
+import { deriveSummary, stripImages, userText } from "./siri.mjs";
 import { randomToken } from "./web-auth.mjs";
 
 /** 手机生成并随流式请求发给 Worker 的会话密钥，不写入 Worker 存储。 */
@@ -58,11 +59,7 @@ function forwardHeaders({ url, token }, accept) {
  */
 export function buildStreamEnvelope({ cfg, feature, mode, contentKey, messages, session, hasHistory, continueUrl, now = new Date() }) {
 	const canDraw = feature === "chat" && cfg.image?.ok === true;
-	const split = Boolean(canDraw && cfg.toolsExclusive && cfg.serverTools);
-	const isDefaultDrawPrompt = split && cfg.system === defaultSystemPrompt(true);
-	const nowLine = describeNow(now);
-	const systemBase = mode === "compose" ? composeSystem(cfg.composePrompt) : feature === "vision" ? cfg.visionPrompt : isDefaultDrawPrompt ? `${cfg.system}\n${PROMPT_SEARCH}` : cfg.system;
-	const input = cfg.vision ? messages : stripImages(messages);
+	const prompts = mode === "compose" ? { system: composeSystem(cfg.composePrompt) } : feature === "vision" ? { system: cfg.visionPrompt } : chatPrompts(cfg);
 	const llm = {
 		provider: cfg.provider,
 		label: cfg.label,
@@ -72,7 +69,7 @@ export function buildStreamEnvelope({ cfg, feature, mode, contentKey, messages, 
 		model: cfg.model,
 		vision: cfg.vision,
 		thirdParty: cfg.thirdParty === true,
-		system: `${systemBase}\n\n${nowLine}`,
+		...prompts,
 		...(cfg.maxTokens && { maxTokens: cfg.maxTokens }),
 		...(cfg.maxTokensField && { maxTokensField: cfg.maxTokensField }),
 		...(cfg.apiVersion && { apiVersion: cfg.apiVersion }),
@@ -80,7 +77,7 @@ export function buildStreamEnvelope({ cfg, feature, mode, contentKey, messages, 
 		...(cfg.headers && { headers: cfg.headers }),
 		...(cfg.body && { body: cfg.body }),
 		...((feature === "chat" || feature === "vision") && cfg.serverTools && { serverTools: cfg.serverTools }),
-		...(split && { toolsExclusive: true, ...(isDefaultDrawPrompt && { searchSystem: `${defaultSystemPrompt(false)}\n\n${nowLine}` }) }),
+		...(canDraw && cfg.toolsExclusive && { toolsExclusive: true }),
 	};
 	return {
 		v: STREAM_PROTOCOL_VERSION,
@@ -93,9 +90,11 @@ export function buildStreamEnvelope({ cfg, feature, mode, contentKey, messages, 
 		continueUrl,
 		summary: deriveSummary(messages),
 		timeout: cfg.timeout,
-		messages: input,
+		nowLine: describeNow(now),
+		messages: cfg.vision || canDraw ? messages : stripImages(messages),
 		llm,
 		image: canDraw ? cfg.image : null,
+		...(canDraw && cfg.image.protocol && isImageQuery(userText(messages)) && { localTask: imageTasks(cfg.image)[0] }),
 	};
 }
 

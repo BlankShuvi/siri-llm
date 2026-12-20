@@ -33,6 +33,7 @@ E2E_PROVIDER=deepseek E2E_KEY=你的密钥 E2E_WEB_SEARCH=1 node e2e.mjs "今天
 目录：
 
 ```
+src/chat.mjs         本地与 Worker 共用的对话流程，含工具降级、联网路由、绘图与取回
 src/main.mjs         对话脚本：解析 Siri 请求 → 问模型 → （画图）→ 生成 Siri 响应
 src/account.mjs      账号信息脚本：生成账号名
 src/serve-image.mjs  本地图片脚本：返回存好的图片

@@ -12,7 +12,7 @@ const PROMPT_BASE = ["你是 iPhone 上 Siri 背后的智能助手。用户用�
 const PROMPT_TRIGGER = "用户是对 Siri 说「问千问」「让千问……」「帮我问千问……」这类话来唤起你的。这只是唤起方式，请忽略这些说法，直接回答问题本身，不要说你没法向千问提问。";
 const PROMPT_TIME = "回答日期、星期、时间、节日、农历之类的问题时，以系统提示最后给出的「当前时间」为准，那是用户手机上的时间。";
 const PROMPT_DRAW = "用户要求画图、生成图片、换一张图，或修改、重绘已提供的照片或之前生成的图片时，调用 generate_image 工具。";
-export const PROMPT_SEARCH = "用户询问最新新闻、天气、价格、汇率、赛事等实时信息或不确定的事实时，调用 search_web 工具上网搜索。";
+const PROMPT_SEARCH = "用户询问最新新闻、天气、价格、汇率、赛事等实时信息或不确定的事实时，调用 search_web 工具上网搜索。";
 const PROMPT_NO_DRAW = "你不能直接画图。用户要求画图时，如实说明，并给一段可以交给绘图工具的提示词。";
 const PROMPT_VIDEO = "用户要求生成视频时，说明目前无法生成视频，并给一段可以交给视频工具的提示词。";
 const PROMPT_IMAGE_NOTICE = "如果用户消息里出现「[图片：…]」这样的占位说明，说明你看不到图片，请如实告诉用户，不要编造图片内容。";
@@ -23,6 +23,14 @@ const PROMPT_IMAGE_NOTICE = "如果用户消息里出现「[图片：…]」这�
  * @returns {string} 提示词
  */
 export const defaultSystemPrompt = canDraw => [...PROMPT_BASE, PROMPT_TRIGGER, PROMPT_TIME, canDraw ? PROMPT_DRAW : PROMPT_NO_DRAW, PROMPT_VIDEO, PROMPT_IMAGE_NOTICE].join("\n");
+
+/** 工具互斥时只补充内置提示词；用户自定义的内容始终原样使用。 */
+export function chatPrompts(cfg) {
+	if (cfg.image?.ok && cfg.toolsExclusive && cfg.serverTools && cfg.system === defaultSystemPrompt(true)) {
+		return { system: cfg.system + "\n" + PROMPT_SEARCH, searchSystem: defaultSystemPrompt(false) };
+	}
+	return { system: cfg.system };
+}
 
 /** 账号名默认显示什么：模型名和余额（没有余额的服务商只显示模型名） */
 export const DEFAULT_ACCOUNT_TEXT = "{model} · {balance}";
