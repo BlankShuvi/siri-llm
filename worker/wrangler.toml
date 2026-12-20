@@ -11,5 +11,5 @@ bindings = [
 tag = "v1"
 new_sqlite_classes = ["SiriStreamStore"]
 
-# 强烈建议设置访问令牌（通过 Dashboard 或 `wrangler secret put STREAM_TOKEN` 写入），
+# 必须设置访问令牌（通过 Dashboard 或 `wrangler secret put STREAM_TOKEN` 写入），
 # 并在手机设置面板的「流式输出 -> 访问令牌」里填入相同的值。

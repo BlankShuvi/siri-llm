@@ -13,6 +13,7 @@ import { readSettings } from "../src/settings.mjs";
 import { SIRI_VISION_MODEL_ID } from "../src/siri.mjs";
 import { normalizeStreamURL } from "../src/urls.mjs";
 import { workerCode } from "../worker/build.mjs";
+import { createWorkerHandler } from "../worker/core.mjs";
 import { startNodeWorker } from "../worker/node.mjs";
 import { createMemoryStore } from "../worker/store.mjs";
 import { argString, composeBody, fakePng, joinDeltas, parseFrames, siriBody, startUpstream } from "./helpers.mjs";
@@ -86,6 +87,16 @@ async function proxyForward(donePayload, method = "POST") {
 	}
 	return { status: response.status, headers: response.headers, chunks, text: chunks.join("") };
 }
+
+test("Worker 每个入口都要求令牌，未配置时不读存储、不访问上游", async () => {
+	const handle = createWorkerHandler({ fetchImpl: () => assert.fail("不应请求上游") });
+	assert.throws(() => startNodeWorker({ port: 0, token: " " }), /STREAM_TOKEN/);
+	for (const path of ["/", "/health", "/v1/stream", "/v1/images/" + "a".repeat(32) + ".png"]) {
+		const request = new Request("https://stream.test" + path, { method: path === "/v1/stream" ? "POST" : "GET" });
+		for (const token of ["", " "]) assert.equal((await handle(request, { token })).status, 503);
+		assert.equal((await handle(request, { token: "required" })).status, 401);
+	}
+});
 
 test("切换流式地址不复用旧令牌，非本机 HTTP 和含凭据地址不可用", async () => {
 	for (const url of ["http://example.org", "http://localhost.example.org", "https://secret@host", "https://host/?token=x", "https://host#path", "http://127.0.0.1\\@host"]) {

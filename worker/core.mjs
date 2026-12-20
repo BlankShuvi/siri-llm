@@ -219,12 +219,12 @@ export function createWorkerHandler({ store: defaultStore = createMemoryStore(),
 		const region = ctx.region ?? defaultRegion;
 		const waitUntil = typeof ctx.waitUntil === "function" ? p => ctx.waitUntil(p) : p => p.catch(() => {});
 
-		if (expectedToken) {
-			const auth = request.headers.get("authorization") ?? "";
-			const provided = auth.startsWith("Bearer ") ? auth.slice(7) : "";
-			if (!provided || !safeEqual(provided, expectedToken)) {
-				return new Response(JSON.stringify({ ok: false, error: "Unauthorized" }), { status: 401, headers: JSON_HEADERS });
-			}
+		if (!expectedToken.trim()) {
+			return new Response(JSON.stringify({ ok: false, error: "STREAM_TOKEN is required" }), { status: 503, headers: JSON_HEADERS });
+		}
+		const auth = request.headers.get("authorization") ?? "";
+		if (!safeEqual(auth, "Bearer " + expectedToken.trim())) {
+			return new Response(JSON.stringify({ ok: false, error: "Unauthorized" }), { status: 401, headers: JSON_HEADERS });
 		}
 
 		const { pathname } = new URL(request.url);

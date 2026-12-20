@@ -9,6 +9,7 @@ import { createMemoryStore } from "./store.mjs";
  * 2) macOS 用户纯本机 0 云端流式服务（StreamURL 填 http://127.0.0.1:8787）。
  */
 export function startNodeWorker({ host = "127.0.0.1", port = 8787, token = "", store = createMemoryStore(), fetchImpl = globalThis.fetch } = {}) {
+	if (!token.trim()) throw new Error("请先设置 STREAM_TOKEN。");
 	const handle = createWorkerHandler({ store, token, region: "local", fetchImpl });
 	const server = http.createServer(async (req, res) => {
 		const abort = new AbortController();
