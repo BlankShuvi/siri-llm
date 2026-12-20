@@ -1,6 +1,6 @@
 import http from "node:http";
 import { Readable } from "node:stream";
-import { MAX_ENVELOPE_BYTES, createWorkerHandler } from "./core.mjs";
+import { createWorkerHandler } from "./core.mjs";
 import { createMemoryStore } from "./store.mjs";
 
 /**
@@ -21,22 +21,11 @@ export function startNodeWorker({ host = "127.0.0.1", port = 8787, token = "", s
 		for (const [k, v] of Object.entries(req.headers)) {
 			if (v !== undefined) headers.set(k, Array.isArray(v) ? v.join(", ") : v);
 		}
-		const hasBody = req.method !== "GET" && req.method !== "HEAD";
 		const init = { method: req.method, headers, signal: abort.signal };
-		if (hasBody) {
-			const chunks = [];
-			let total = 0;
-			for await (const chunk of req) {
-				total += chunk.length;
-				if (total > MAX_ENVELOPE_BYTES) {
-					res.writeHead(413, { "Content-Type": "application/json; charset=utf-8" });
-					res.end(JSON.stringify({ ok: false, error: "Payload Too Large" }));
-					req.destroy();
-					return;
-				}
-				chunks.push(chunk);
-			}
-			init.body = Buffer.concat(chunks);
+		if (req.method !== "GET" && req.method !== "HEAD") {
+			// 交给共用入口先认证再限量读取，避免在 Node 入口提前复制一份完整请求体。
+			init.body = Readable.toWeb(req);
+			init.duplex = "half";
 		}
 		try {
 			const response = await handle(new Request(url, init));

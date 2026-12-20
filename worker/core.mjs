@@ -9,13 +9,13 @@ import { UpstreamError, buildRequest, errorMessage, imageRejected, parseResponse
 import { trimMessages } from "../src/session.mjs";
 import { IMAGE_GONE, SIRI_VISION_MODEL_ID, createSiriEnvelope, createSiriImageResponse, createSiriResponse, splitText, stripImages } from "../src/siri.mjs";
 import { visionSummary } from "../src/vision.mjs";
-import { createComposeSplitter, createThinkFilter, createUpstreamParser, parseSSEStream } from "./sse.mjs";
+import { createComposeSplitter, createThinkFilter, createUpstreamParser, parseSSEStream, readChunks } from "./sse.mjs";
 import { IMAGE_TTL_SEC, SESSION_TTL_SEC, createMemoryStore, decryptJson, encryptJson, packImage, streamTasks, unpackImage } from "./store.mjs";
 
 const SSE_HEADERS = { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no" };
 const JSON_HEADERS = { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" };
 /** 信封大小上限（10 MB，足够 4 张改图照片，防止恶意大包 OOM） */
-export const MAX_ENVELOPE_BYTES = 10 * 1024 * 1024;
+const MAX_ENVELOPE_BYTES = 10 * 1024 * 1024;
 /** 单次流式保存正文字符上限（防超长流占用内存） */
 const MAX_SAVED_REPLY_CHARS = 32_000;
 /** 给代理往返与 siri.finish() 留出安全余量，避免客户端先于 Worker 硬切导致空白卡片 */
@@ -71,26 +71,12 @@ const pause = ms =>
 
 /** 无 Content-Length 的分块请求也按实际字节数限流，超限立即关闭读端。 */
 async function readBytes(response, limit, signal) {
-	const reader = response.body?.getReader();
-	if (!reader) return new Uint8Array();
-	const cancel = () => reader.cancel().catch(() => {});
+	if (!response.body) return new Uint8Array();
 	const chunks = [];
 	let size = 0;
-	signal?.addEventListener("abort", cancel, { once: true });
-	try {
-		while (true) {
-			signal?.throwIfAborted();
-			const { value, done } = await reader.read();
-			signal?.throwIfAborted();
-			if (done) break;
-			size += value.byteLength;
-			if (size > limit) throw new UpstreamError("请求或响应过大。", 413);
-			chunks.push(value);
-		}
-	} finally {
-		cancel();
-		reader.releaseLock();
-		signal?.removeEventListener("abort", cancel);
+	for await (const chunk of readChunks(response.body, limit, signal)) {
+		chunks.push(chunk);
+		size += chunk.byteLength;
 	}
 	if (chunks.length === 1) return chunks[0];
 	const bytes = new Uint8Array(size);
@@ -158,13 +144,13 @@ export function createWorkerHandler({ store: defaultStore = createMemoryStore(),
 			return new Response(JSON.stringify({ ok: false, error: "Not Found" }), { status: 404, headers: JSON_HEADERS });
 		}
 
-		const contentLength = Number(request.headers.get("content-length") || 0);
-		if (contentLength > MAX_ENVELOPE_BYTES) {
+		const limit = pathname === "/v1/image-task" ? 8192 : MAX_ENVELOPE_BYTES;
+		if (Number(request.headers.get("content-length")) > limit) {
 			return new Response(JSON.stringify({ ok: false, error: "Payload Too Large" }), { status: 413, headers: JSON_HEADERS });
 		}
 		let env;
 		try {
-			env = JSON.parse(await readText(request, pathname === "/v1/image-task" ? 8192 : MAX_ENVELOPE_BYTES, request.signal));
+			env = JSON.parse(await readText(request, limit, request.signal));
 		} catch (error) {
 			const large = error.status === 413;
 			return new Response(JSON.stringify({ ok: false, error: large ? "Payload Too Large" : "Invalid JSON" }), { status: large ? 413 : 400, headers: JSON_HEADERS });
@@ -215,8 +201,9 @@ export function createWorkerHandler({ store: defaultStore = createMemoryStore(),
 			let messages = env.messages;
 			let siri = null;
 			let savedText = "";
+			let outputChars = 0;
 			const keepalive = setInterval(() => {
-				if (!closed && Date.now() - lastWrite >= KEEPALIVE_MS) send(": keepalive\n\n");
+				if (!closed && writer.desiredSize > 0 && Date.now() - lastWrite >= KEEPALIVE_MS) send(": keepalive\n\n");
 			}, KEEPALIVE_MS);
 			keepalive.unref?.();
 
@@ -224,6 +211,9 @@ export function createWorkerHandler({ store: defaultStore = createMemoryStore(),
 				if (!text) return;
 				const body = siri ? text : text.trimStart();
 				if (!body) return;
+				// Siri 完成帧会重复携带全文，限制累计正文而非仅限制单帧。
+				outputChars += body.length;
+				if (outputChars > 512 * 1024) throw new UpstreamError("回答过长，请分段提问。");
 				if (!siri) {
 					siri = createSiriResponse({ contentKey, model: modelEnd, shell });
 					await send(siri.start({ opened: true }));

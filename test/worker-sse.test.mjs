@@ -153,4 +153,12 @@ test("worker/store：AES-256-GCM 会话加解密、图片封包与有界内存 T
 	assert.equal(await store.getText("c"), "3");
 	now += 11_000;
 	assert.equal(await store.getText("c"), null, "TTL 过期后不可读");
+
+	const cache = createMemoryStore({ maxBytes: 8 });
+	await cache.putBytes("img", new Uint8Array(7), 10);
+	await cache.putBytes("img", new Uint8Array(6), 10);
+	await cache.putText("task", "a", 10);
+	assert.ok(await cache.getBytes("img"), "覆盖时释放原来占用的容量");
+	await cache.putText("task", "ab", 10);
+	assert.equal(await cache.getBytes("img"), null, "按字节上限淘汰旧记录");
 });

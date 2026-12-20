@@ -100,26 +100,34 @@ export function unpackImage(packed) {
 
 /**
  * 有界内存存储（供本地 Node 运行、单测，或无外部存储绑定时的短期回退）。
- * 带显式容量上限与 TTL 淘汰，不会 OOM。
- * @param {{maxEntries?:number,now?:()=>number}} [options]
+ * 同时限制条数与总字节，避免 64 张大图占满实例内存。
+ * @param {{maxEntries?:number,maxBytes?:number,now?:()=>number}} [options]
  */
-export function createMemoryStore({ maxEntries = 64, now = Date.now } = {}) {
+export function createMemoryStore({ maxEntries = 64, maxBytes = 24 * 1024 * 1024, now = Date.now } = {}) {
 	const map = new Map();
+	let bytes = 0;
+	const remove = key => {
+		bytes -= map.get(key)?.size ?? 0;
+		map.delete(key);
+	};
 	const read = key => {
 		const entry = map.get(key);
 		if (!entry) return null;
 		if (entry.exp <= now()) {
-			map.delete(key);
+			remove(key);
 			return null;
 		}
 		return entry.value;
 	};
 	const write = (key, value, ttlSec) => {
-		map.delete(key);
-		map.set(key, { value, exp: now() + ttlSec * 1000 });
+		const size = typeof value === "string" ? value.length * 2 : value.byteLength;
+		if (size > maxBytes) throw new Error("数据超过 Worker 缓存上限。");
+		remove(key);
 		const t = now();
-		for (const [k, entry] of map) if (entry.exp <= t) map.delete(k);
-		while (map.size > maxEntries) map.delete(map.keys().next().value);
+		for (const [k, entry] of map) if (entry.exp <= t) remove(k);
+		map.set(key, { value, size, exp: t + ttlSec * 1000 });
+		bytes += size;
+		while (map.size > maxEntries || bytes > maxBytes) remove(map.keys().next().value);
 	};
 	return {
 		name: "memory",

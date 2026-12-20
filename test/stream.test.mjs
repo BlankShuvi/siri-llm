@@ -98,6 +98,16 @@ test("Worker 每个入口都要求令牌，未配置时不读存储、不访问�
 	}
 });
 
+test("Worker 先鉴权，再按实际分块字节数限制任务查询", async () => {
+	const handle = createWorkerHandler({ token: "test" });
+	const body = new ReadableStream({ start(c) { c.enqueue(new Uint8Array(6000)); c.enqueue(new Uint8Array(3000)); c.close(); } });
+	const request = new Request("https://stream.test/v1/image-task", { method: "POST", body, duplex: "half" });
+	assert.equal((await handle(request)).status, 401);
+	assert.equal(request.bodyUsed, false);
+	request.headers.set("Authorization", "Bearer test");
+	assert.equal((await handle(request)).status, 413);
+});
+
 test("切换流式地址不复用旧令牌，非本机 HTTP 和含凭据地址不可用", async () => {
 	for (const url of ["http://example.org", "http://localhost.example.org", "https://secret@host", "https://host/?token=x", "https://host#path", "http://127.0.0.1\\@host"]) {
 		assert.equal(normalizeStreamURL(url), "");
