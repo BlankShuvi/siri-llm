@@ -4,42 +4,43 @@ import { createDOStore, createKVStore, createMemoryStore } from "./store.mjs";
 const fallbackStore = createMemoryStore();
 const handle = createWorkerHandler();
 
-/**
- * Cloudflare SQLite Durable Object：单会话 / 单图片强一致短效存储（免费套餐 5GB / 10万次/天）。
- * 写入时设置 Alarm，到期后自动 deleteAll() 彻底释放空间，零残留。
- */
+// SQLite 单行容不下完整图片或长会话。每个对象只保留一份数据，按 1 MiB 分行原子替换。
+const CHUNK_SIZE = 1024 * 1024;
+
 export class SiriStreamStore {
 	constructor(ctx) {
-		this.ctx = ctx;
-		this.sql = ctx.storage.sql;
-		this.sql.exec("CREATE TABLE IF NOT EXISTS entry (id INTEGER PRIMARY KEY CHECK (id = 1), val BLOB NOT NULL, exp INTEGER NOT NULL)");
+		this.storage = ctx.storage;
+		this.storage.sql.exec("CREATE TABLE IF NOT EXISTS chunks (part INTEGER PRIMARY KEY, val BLOB NOT NULL, exp INTEGER NOT NULL)");
 	}
 
 	async fetch(request) {
-		const url = new URL(request.url);
-		const now = Date.now();
+		const { sql } = this.storage;
 		if (request.method === "GET") {
-			const rows = this.sql.exec("SELECT val, exp FROM entry WHERE id = 1").toArray();
-			if (rows.length === 0 || rows[0].exp <= now) {
-				await this.ctx.storage.deleteAll();
-				return new Response("Not Found", { status: 404 });
-			}
-			const val = rows[0].val;
-			return new Response(url.pathname === "/text" ? new TextDecoder().decode(val) : val, { status: 200 });
+			const rows = sql.exec("SELECT val FROM chunks WHERE exp > ? ORDER BY part", Date.now()).toArray();
+			if (!rows.length) return new Response("Not Found", { status: 404 });
+			return new Response(new Blob(rows.map(row => row.val)));
 		}
 		if (request.method === "PUT") {
-			const ttlSec = Math.min(86400, Math.max(60, Number(url.searchParams.get("ttl")) || 3600));
-			const exp = now + ttlSec * 1000;
+			const ttl = Number(new URL(request.url).searchParams.get("ttl"));
+			const exp = Date.now() + Math.min(86400, Math.max(60, ttl || 3600)) * 1000;
 			const bytes = new Uint8Array(await request.arrayBuffer());
-			this.sql.exec("INSERT OR REPLACE INTO entry (id, val, exp) VALUES (1, ?, ?)", bytes, exp);
-			await this.ctx.storage.setAlarm(exp);
-			return new Response("OK", { status: 200 });
+			this.storage.transactionSync(() => {
+				sql.exec("DELETE FROM chunks");
+				for (let start = 0; start < bytes.length; start += CHUNK_SIZE) {
+					sql.exec("INSERT INTO chunks VALUES (?, ?, ?)", start, bytes.subarray(start, start + CHUNK_SIZE), exp);
+				}
+			});
+			await this.storage.setAlarm(exp);
+			return new Response(null, { status: 204 });
 		}
 		return new Response("Method Not Allowed", { status: 405 });
 	}
 
 	async alarm() {
-		await this.ctx.storage.deleteAll();
+		// 旧闹钟晚到时保留刚被追问续期的记录。
+		const [row] = this.storage.sql.exec("SELECT exp FROM chunks LIMIT 1").toArray();
+		if (row?.exp > Date.now()) return this.storage.setAlarm(row.exp);
+		await this.storage.deleteAll();
 	}
 }
 
