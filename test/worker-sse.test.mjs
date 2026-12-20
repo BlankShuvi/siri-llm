@@ -130,7 +130,7 @@ test("createComposeSplitter：正文逐片实时吐出，跨分片命中 @@@ 后
 	assert.deepEqual(s2.finish().refinements, DEFAULT_REFINEMENTS);
 });
 
-test("worker/store：AES-256-GCM 零知识加解密、图片封包与有界内存 TTL 淘汰", async () => {
+test("worker/store：AES-256-GCM 会话加解密、图片封包与有界内存 TTL 淘汰", async () => {
 	const key = "0123456789abcdef".repeat(4);
 	const wrongKey = "fedcba9876543210".repeat(4);
 	const payload = [{ role: "user", parts: [{ type: "text", text: "秘密消息" }] }];

@@ -1,16 +1,13 @@
-import { randomHex } from "./bytes.mjs";
 import { composeSystem } from "./compose.mjs";
 import { PROMPT_SEARCH, defaultSystemPrompt } from "./config.mjs";
 import { STREAM_PROTOCOL_VERSION } from "./constants.mjs";
 import { $app, Storage } from "./deps.mjs";
 import { describeNow } from "./now.mjs";
 import { deriveSummary, stripImages } from "./siri.mjs";
+import { randomToken } from "./web-auth.mjs";
 
-/** 本地随机生成的会话加密密钥（64 位十六进制 = 256 bit AES-GCM），只存手机本地，不写进云端配置 */
+/** 手机生成并随流式请求发给 Worker 的会话密钥，不写入 Worker 存储。 */
 const SESSION_KEY = "SiriLLMStreamKey";
-
-/** 转发到 Worker 时需要清掉的旧请求头：由代理内核重新计算连接、长度与伪头，不把千问的认证头带给 Worker */
-const DROP_HEADERS = /^(?::.*|host|content-length|content-type|authorization|accept|accept-encoding|transfer-encoding|connection|keep-alive|proxy-connection)$/i;
 
 /**
  * 当前运行环境与配置是否可以走流式转发。
@@ -18,7 +15,7 @@ const DROP_HEADERS = /^(?::.*|host|content-length|content-type|authorization|acc
  * @param {object} cfg resolveConfig 的成功结果（或仅含 stream 的对象）
  * @returns {boolean} 是否走流式转发
  */
-export const canStream = cfg => Boolean($app !== "Quantumult X" && cfg?.stream?.enabled && cfg?.stream?.url);
+export const canStream = cfg => Boolean($app !== "Quantumult X" && cfg.stream?.enabled && cfg.stream.token);
 
 /**
  * 取出主机名（含端口），作为转发请求的新 Host 头。
@@ -38,29 +35,20 @@ export function hostOf(url) {
 export function streamSessionKey() {
 	const existing = Storage.getItem(SESSION_KEY, "");
 	if (typeof existing === "string" && /^[0-9a-f]{64}$/.test(existing)) return existing;
-	const created = randomHex(64);
+	const created = randomToken(32);
 	Storage.setItem(SESSION_KEY, created);
 	return created;
 }
 
-/**
- * 清理原请求头，构造发往流式 Worker 的请求头（同步更新 Host / HTTP/2 :authority 与认证令牌）。
- * @param {{url:string,token?:string,headers?:Record<string,string>,accept:string,contentType?:string}} options 参数
- * @returns {Record<string,string>} 新的请求头
- */
-function forwardHeaders({ url, token, headers, accept, contentType }) {
-	const host = hostOf(url);
-	const clean = {};
-	for (const [name, value] of Object.entries(headers ?? {})) {
-		if (!DROP_HEADERS.test(name)) clean[name] = value;
-	}
-	clean.Host = host;
-	clean.Accept = accept;
-	clean["Accept-Encoding"] = "identity";
-	if (contentType) clean["Content-Type"] = contentType;
-	if (token) clean.Authorization = `Bearer ${token}`;
-	clean["X-Siri-Stream-Version"] = String(STREAM_PROTOCOL_VERSION);
-	return clean;
+// 只发送 Worker 所需的头，不能把千问的 Cookie、认证或设备标识转给第三方。
+function forwardHeaders({ url, token }, accept) {
+	return {
+		Host: hostOf(url),
+		Authorization: "Bearer " + token,
+		Accept: accept,
+		"Accept-Encoding": "identity",
+		"X-Siri-Stream-Version": String(STREAM_PROTOCOL_VERSION),
+	};
 }
 
 /**
@@ -113,27 +101,27 @@ export function buildStreamEnvelope({ cfg, feature, mode, contentKey, messages, 
 
 /**
  * 构造交给代理工具 `$done` 的流式对话转发载荷（改写 url / headers / body，不拦截响应，让代理内核原生透传 SSE）。
- * @param {{stream:{url:string,token?:string},requestHeaders?:Record<string,string>,envelope:object}} options 参数
+ * @param {{stream:{url:string,token:string},envelope:object}} options 参数
  * @returns {{url:string,headers:Record<string,string>,body:string}} 交给 `$done` 的对象
  */
-export function buildStreamForward({ stream, requestHeaders, envelope }) {
+export function buildStreamForward({ stream, envelope }) {
 	const url = `${stream.url}/v1/stream`;
 	return {
 		url,
-		headers: forwardHeaders({ url, token: stream.token, headers: requestHeaders, accept: "text/event-stream", contentType: "application/json" }),
+		headers: { ...forwardHeaders(stream, "text/event-stream"), "Content-Type": "application/json" },
 		body: JSON.stringify(envelope),
 	};
 }
 
 /**
  * 构造交给代理工具 `$done` 的流式图片转发载荷（本地找不到图时，把 Siri 的取图请求透明转发到 Worker 缓存）。
- * @param {{stream:{url:string,token?:string},requestHeaders?:Record<string,string>,file:string}} options 参数；file 如 `<32位hex>.jpg`
+ * @param {{stream:{url:string,token:string},file:string}} options 参数；file 如 `<32位hex>.jpg`
  * @returns {{url:string,headers:Record<string,string>}} 交给 `$done` 的对象
  */
-export function buildStreamImageForward({ stream, requestHeaders, file }) {
+export function buildStreamImageForward({ stream, file }) {
 	const url = `${stream.url}/v1/images/${file}`;
 	return {
 		url,
-		headers: forwardHeaders({ url, token: stream.token, headers: requestHeaders, accept: "image/*" }),
+		headers: forwardHeaders(stream, "image/*"),
 	};
 }

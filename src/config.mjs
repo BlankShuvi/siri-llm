@@ -178,12 +178,13 @@ export function resolveImageConfig(args) {
 /**
  * 整理流式服务配置（不要求对话配置完整，供图片脚本和设置面板测试共用）。
  * @param {Record<string, string>} args 参数
- * @returns {{enabled:boolean,url:string,token:string}|null} 没填合法地址时返回 null
+ * @returns {{enabled:boolean,url:string,token:string}|null} 地址或令牌不完整时返回 null
  */
 export function resolveStreamConfig(args) {
 	const url = normalizeStreamURL(args.StreamURL ?? "");
-	if (!url) return null;
-	return { enabled: args.EnableStream === "1", url, token: (args.StreamToken ?? "").replace(/^Bearer\s+/i, "") };
+	const token = (args.StreamToken ?? "").trim().replace(/^Bearer(?:\s+|$)/i, "");
+	if (!url || !/^[\x21-\x7e]+$/.test(token)) return null;
+	return { enabled: args.EnableStream === "1", url, token };
 }
 
 /**

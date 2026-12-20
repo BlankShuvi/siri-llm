@@ -1,12 +1,13 @@
 import { describeAccount } from "./account.mjs";
+import { ARGUMENTS } from "./arguments.mjs";
 import { cachedBalance, getBalance, supportsBalance } from "./balance.mjs";
 import { bytesToBase64 } from "./bytes.mjs";
 import { deployCloudflareWorker, readCfToken, saveCfToken } from "./cf-deploy.mjs";
 import { DEFAULT_COMPOSE_PROMPT } from "./compose.mjs";
-import { DEFAULT_ACCOUNT_TEXT, TIMEOUT, defaultSystemPrompt, maskKey, resolveConfig, resolveImageConfig, resolveStreamConfig } from "./config.mjs";
+import { TIMEOUT, defaultSystemPrompt, maskKey, resolveConfig, resolveImageConfig, resolveStreamConfig } from "./config.mjs";
 import { STREAM_PROTOCOL_VERSION, USER_AGENT } from "./constants.mjs";
 import { CUSTOM_FIELDS, FORMATS, MAX_CUSTOM, TEMPLATES, customName, parseIds, parseProviderId } from "./custom.mjs";
-import { fetch } from "./deps.mjs";
+import { $app, fetch } from "./deps.mjs";
 import { describeFeatures } from "./features.mjs";
 import { generateImage, inspectImage } from "./image.mjs";
 import { imageTasks, pendingText, runImageTask } from "./image-tasks.mjs";
@@ -20,7 +21,7 @@ import { readState, recordTest, resetStats } from "./state.mjs";
 import { canStream } from "./stream.mjs";
 import { testModel } from "./test-model.mjs";
 import { THINKING_CATALOG } from "./thinking.mjs";
-import { isGeminiURL } from "./urls.mjs";
+import { isGeminiURL, normalizeStreamURL } from "./urls.mjs";
 import { DEFAULT_VISION_PROMPT } from "./vision.mjs";
 
 /**
@@ -54,17 +55,8 @@ export class ApiError extends Error {
  */
 const plain = text => text.replace(/\uff08[A-Za-z]+\uff09/g, "");
 
-/** 非空参数的默认值（不引入含大量模块说明文本的 arguments.mjs，避免打进网页脚本） */
-const DEFAULTS = {
-	...Object.fromEntries(Object.values(PROVIDERS).map(({ arg, model }) => [`${arg}Model`, model])),
-	Provider: DEFAULT_PROVIDER,
-	RelayFormat: "openai",
-	WebSearch: "0",
-	Timeout: String(TIMEOUT.default),
-	EnableStream: "0",
-	AccountText: DEFAULT_ACCOUNT_TEXT,
-	LogLevel: "WARN",
-};
+/** 模块和面板共用默认值，打包时省略模块的参数说明。 */
+const DEFAULTS = Object.fromEntries(ARGUMENTS.map(({ name, value }) => [name, value]));
 /** 存密钥的那些参数：值不会出现在任何响应里 */
 const SECRET_NAMES = new Set([...Object.values(PROVIDERS).map(({ arg }) => `${arg}Key`), "StreamToken"]);
 
@@ -88,7 +80,7 @@ function summarize(cfg, image, stream) {
 		label: cfg.label,
 		model: cfg.model,
 		image: image === null ? null : image.ok ? { ok: true, label: image.label, model: image.model } : { ok: false, error: plain(image.error) },
-		stream: stream ? { enabled: canStream({ stream }), configured: true, url: stream.url } : null,
+		stream: stream ? { enabled: canStream({ stream }) } : null,
 	};
 }
 
@@ -99,6 +91,8 @@ function summarize(cfg, image, stream) {
 export function buildView() {
 	const args = loadArgs();
 	const cfg = resolveConfig(args);
+	const stream = resolveStreamConfig(args);
+	const image = resolveImageConfig(args);
 	const features = describeFeatures(args);
 	const state = readState();
 	const values = {};
@@ -121,7 +115,7 @@ export function buildView() {
 	// 开关统一成 1 / 0（接管项没填、填空都是打开；联网搜索只有填 1 才是打开）
 	for (const item of features) values[item.arg] = item.enabled ? "1" : "0";
 	values.WebSearch = args.WebSearch === "1" ? "1" : "0";
-	values.EnableStream = args.EnableStream === "1" ? "1" : "0";
+	values.EnableStream = canStream({ stream }) ? "1" : "0";
 	const cfKey = readCfToken();
 	secrets.CloudflareToken = cfKey ? { hint: cfKey.length > 12 ? maskKey(cfKey) : "" } : null;
 	// 自定义服务商：编号清单和每一份的设置；密钥和上面一样，只给「有没有填」和遮住的样子
@@ -166,9 +160,9 @@ export function buildView() {
 		thinkingCatalog: THINKING_CATALOG,
 		features,
 		stats,
-		imageTasks: imageTasks(resolveImageConfig(args)),
+		imageTasks: imageTasks(image),
 		history: records.map(describeEntry),
-		config: summarize(cfg, resolveImageConfig(args), resolveStreamConfig(args)),
+		config: summarize(cfg, image, stream),
 		status: {
 			test: test ? describeTest(test) : "",
 			testOk: test ? test.ok : null,
@@ -188,7 +182,9 @@ export function buildView() {
 function draftArgs(values) {
 	const { values: clean, errors } = normalizeValues(values ?? {});
 	if (errors.length > 0) throw new ApiError(errors.map(item => item.error).join("\n"));
-	return { ...loadArgs(), ...clean };
+	const args = loadArgs();
+	checkStreamAddress(args, clean);
+	return { ...args, ...clean };
 }
 
 /**
@@ -210,18 +206,37 @@ function withPlaceholderModels(args) {
 	return { ...args, ...patch };
 }
 
+// 更换服务地址时，不能把原来的令牌发给新地址（包括保存前的测试）。
+function checkStreamAddress(args, values) {
+	if (values.StreamURL !== undefined && values.StreamURL !== normalizeStreamURL(args.StreamURL ?? "") && !("StreamToken" in values)) values.StreamToken = "";
+}
+
 /**
  * 保存设置。
  * @param {{set?:Record<string,string>,remove?:string[]}} body set 是改过的项；remove 是要删掉的项（删掉后这一项重新用模块参数）
  * @returns {object} 保存后的面板信息
  * @throws {ApiError} 有不合规矩的值时（一项都不保存）
  */
-function save({ set = {}, remove = [] }) {
+async function save({ set = {}, remove = [] }) {
 	const { values, errors } = normalizeValues(set);
 	if (errors.length > 0) throw new ApiError(errors.map(item => item.error).join("\n"));
 	if (!Array.isArray(remove) || remove.some(name => !isSettingName(name))) throw new ApiError("要恢复的设置项不对。");
+	if (remove.includes("StreamURL") !== remove.includes("StreamToken")) throw new ApiError("请一起恢复流式地址和访问令牌。");
+	const changed = "StreamURL" in values || "StreamToken" in values;
+	const args = loadArgs();
+	checkStreamAddress(args, values);
+	const stream = resolveStreamConfig({ ...args, ...values });
+	if (values.EnableStream === "1" && !stream) throw new ApiError("启用流式需要服务地址和访问令牌。");
+	const verify = changed && values.EnableStream !== "0" && $app !== "Quantumult X";
+	if (changed) values.EnableStream = "0";
 	saveSettings({ set: values, remove });
-	return buildView();
+	if (!verify) return buildView();
+
+	const check = await streamTest({});
+	const current = resolveStreamConfig(loadArgs());
+	if (check.ok && current && current.url === stream?.url && current.token === stream.token) saveSettings({ set: { EnableStream: "1" } });
+	if (!check.ok) check.error += " 未自动开启。";
+	return { ...buildView(), streamCheck: check };
 }
 
 /**
@@ -310,7 +325,7 @@ async function probeStreamHealth({ url, token, policy, timeout }) {
 		response = await fetch({
 			url: `${url}/health`,
 			method: "GET",
-			headers: { Accept: "application/json", "User-Agent": USER_AGENT, ...(token && { Authorization: `Bearer ${token}` }) },
+			headers: { Accept: "application/json", "User-Agent": USER_AGENT, Authorization: "Bearer " + token },
 			timeout,
 			...(policy && { policy }),
 		});
@@ -335,7 +350,7 @@ async function probeStreamHealth({ url, token, policy, timeout }) {
 	const storage = typeof data.storage === "string" ? data.storage : "";
 	const version = Number(data.v) || 0;
 	const notes = [];
-	if (version && version !== STREAM_PROTOCOL_VERSION) notes.push(`版本不一致（v${version}/v${STREAM_PROTOCOL_VERSION}），请更新 Worker。`);
+	if (version !== STREAM_PROTOCOL_VERSION) return { ok: false, ms, error: "流式协议版本不一致，请更新 Worker。" };
 	if (region && RESTRICTED_REGIONS.test(region)) notes.push(`命中受限地区节点（${region}），建议让流式域名走美/日/新节点。`);
 	return { ok: true, ms, version, region, storage, ...(notes.length && { warning: notes.join("\n") }) };
 }
@@ -348,13 +363,13 @@ async function probeStreamHealth({ url, token, policy, timeout }) {
 async function streamTest({ values }) {
 	const args = draftArgs(values);
 	const stream = resolveStreamConfig(args);
-	if (!stream) return { ok: false, error: "请先填流式服务地址。" };
+	if (!stream) return { ok: false, error: "请填写服务地址和访问令牌。" };
 	return probeStreamHealth({ url: stream.url, token: stream.token, policy: args.Policy, timeout: WAIT.stream });
 }
 
 /**
  * 在用户自己的 Cloudflare 账号下一键部署流式 Worker，并自动写入并启用本地流式配置。
- * Cloudflare API 令牌仅用于本次部署请求，不落盘、不回传前端。
+ * 部署成功后在本机保存 Cloudflare API 令牌，面板只显示遮罩。
  * @param {{cfToken?:string,accountId?:string,scriptName?:string,values?:object}} body 参数
  * @returns {Promise<object>} 部署结果（成功时含刷新后的 view，不含任何令牌明文）
  */
@@ -370,7 +385,7 @@ async function streamDeploy({ cfToken, accountId, scriptName, clearToken, values
 		cfToken: resolvedToken,
 		accountId,
 		scriptName,
-		streamToken: (args.StreamToken ?? "").replace(/^Bearer\s+/i, ""),
+		current: resolveStreamConfig(loadArgs()),
 		policy: args.Policy ?? "",
 		timeout: WAIT.deploy,
 	});
@@ -378,23 +393,10 @@ async function streamDeploy({ cfToken, accountId, scriptName, clearToken, values
 
 	saveCfToken(resolvedToken);
 	const probe = await probeStreamHealth({ url: deployed.url, token: deployed.streamToken, policy: args.Policy, timeout: 6 });
-	saveSettings({ set: { ...(probe.ok && { EnableStream: "1" }), StreamURL: deployed.url, StreamToken: deployed.streamToken } });
-	const notes = [];
-	if (deployed.storage !== "durable-object") notes.push("已无状态部署（跨节点追问需开启 Durable Objects）。");
-	if (probe.ok && probe.warning) notes.push(probe.warning);
-	const view = buildView();
-	return {
-		ok: true,
-		tested: probe.ok,
-		enabled: view.values.EnableStream === "1",
-		url: deployed.url,
-		ms: Date.now() - started,
-		region: probe.ok ? probe.region : "",
-		storage: probe.ok ? probe.storage || deployed.storage : deployed.storage,
-		...(!probe.ok && { probeError: probe.error }),
-		...(notes.length && { warning: notes.join("\n") }),
-		view,
-	};
+	saveSettings({ set: { EnableStream: probe.ok ? "1" : "0", StreamURL: deployed.url, StreamToken: deployed.streamToken } });
+	if (!probe.ok) probe.error = "未自动开启，" + probe.error;
+	if (probe.ok && deployed.storage !== "durable-object") probe.warning = [probe.warning, "内存缓存无法保证跨节点追问。"].filter(Boolean).join("\n");
+	return { ok: true, view: buildView(), streamCheck: probe };
 }
 
 const ACTIONS = {

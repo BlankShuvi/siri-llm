@@ -148,16 +148,16 @@ arguments:
   EnableStream:
     type: switch
     title: '[流式] 启用流式输出'
-    description: '开启：通过自建 Worker 逐字输出（需填流式地址）；关闭：走本地非流式'
+    description: '开启：流式请求会将模型密钥、提示词和消息发送给自建 Worker；关闭：走本地非流式'
     default: false
   StreamURL:
     type: input
     title: '[流式] 流式服务地址'
-    description: '自建 Worker 地址（如 https://xxx.workers.dev），留空走本地。'
+    description: '请填自己信任的 HTTPS 地址，留空走本地。'
   StreamToken:
     type: input
     title: '[流式] 流式访问令牌'
-    description: '可选，与 Worker STREAM_TOKEN 一致。'
+    description: '启用流式必填，与 Worker 的 STREAM_TOKEN 一致。'
   AccountText:
     type: input
     title: '[设置页] 账号名处显示的文字'

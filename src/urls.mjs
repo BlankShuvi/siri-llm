@@ -46,13 +46,15 @@ export function normalizeRelayURL(raw) {
 }
 
 /**
- * 规范流式服务地址：必须以 http(s):// 开头、不能含空白，去掉末尾斜杠（不自动补 /v1）。
+ * 流式请求含密钥，只允许 HTTPS 或本机回环 HTTP。拒绝凭据、查询串和片段。
  * @param {string} raw 用户填写的地址
  * @returns {string} 规范后的地址；不合法时返回空字符串
  */
 export function normalizeStreamURL(raw) {
 	const url = raw.trim().replace(/\/+$/, "");
-	return /^https?:\/\/[^/\s]+(?:\/[^\s]*)?$/i.test(url) ? url : "";
+	const match = /^(https?):\/\/([a-z0-9.-]+|\[[\da-f:]+\])(?::(\d{1,5}))?(?:\/[^\\?#\s]*)?$/i.exec(url);
+	if (!match || (match[3] && (+match[3] < 1 || +match[3] > 65535))) return "";
+	return match[1].toLowerCase() === "https" || /^(localhost|127\.0\.0\.1|\[::1\])$/i.test(match[2]) ? url : "";
 }
 
 /**

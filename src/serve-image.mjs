@@ -25,7 +25,7 @@ export function run() {
 			const stream = resolveStreamConfig(args);
 			if (file && canStream({ stream })) {
 				log.info(`流式图片转发 ${file} -> ${hostOf(stream.url)}`);
-				return complete(buildStreamImageForward({ stream, requestHeaders: globalThis.$request?.headers, file }));
+				return complete(buildStreamImageForward({ stream, file }));
 			}
 			log.warn(`本地没有这张图片：${id ?? "地址格式不对"}`);
 			return complete({ response: { status: 404, headers: { "Content-Type": "text/plain; charset=utf-8" }, body: NOT_FOUND } });

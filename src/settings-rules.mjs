@@ -144,7 +144,7 @@ const RULES = {
 		const line = singleLine(raw, "流式服务地址", LIMIT.url);
 		if (line.error || !line.value) return line;
 		const url = normalizeStreamURL(line.value);
-		return url ? ok(url) : fail("流式服务地址要以 http:// 或 https:// 开头。");
+		return url ? ok(url) : fail("请填写 HTTPS 服务地址，只有本机可用 HTTP。");
 	},
 	StreamToken: secret("流式服务的令牌"),
 	AccountText: raw => singleLine(raw, "账号名格式", LIMIT.line),

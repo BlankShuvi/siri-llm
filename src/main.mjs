@@ -275,7 +275,7 @@ export async function run() {
 			const envelope = buildStreamEnvelope({ cfg, feature, mode, contentKey, messages, session, hasHistory, continueUrl });
 			recordRequest({ ok: true, kind: "text", feature, provider: cfg.provider, label: cfg.label, model: cfg.model, chars: 0, stream: true });
 			log.info(`流式转发 ${ACTION[feature]} ${cfg.label} ${cfg.model} -> ${hostOf(cfg.stream.url)}`);
-			return finish(buildStreamForward({ stream: cfg.stream, requestHeaders: globalThis.$request?.headers, envelope }));
+			return finish(buildStreamForward({ stream: cfg.stream, envelope }));
 		}
 		const started = Date.now();
 		const outcome = cfg.ok ? await (mode === "compose" ? compose : feature === "vision" ? see : converse)(cfg, messages, started) : { ok: false, kind: "text", text: lines("还没配置好", `原因：${cfg.error}`, `处理：${FIX_HINT}`), error: cfg.error };

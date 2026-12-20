@@ -3,13 +3,13 @@ import { randomHex } from "./bytes.mjs";
 import { USER_AGENT } from "./constants.mjs";
 import { Storage, fetch } from "./deps.mjs";
 import { failureText } from "./llm.mjs";
+import { workerSource } from "./web-assets.mjs";
+import { randomToken } from "./web-auth.mjs";
 
 const CF_API = "https://api.cloudflare.com/client/v4";
 const CF_TOKEN_KEY = "SiriLLMCfToken";
 const DEFAULT_SCRIPT_NAME = "siri-llm-stream";
 const DEFAULT_COMPAT_DATE = "2025-10-01";
-const MIN_WORKER_BYTES = 1024;
-const MAX_WORKER_BYTES = 512 * 1024;
 const MIN_STEP_SECONDS = 3;
 const TEMPLATE_HINT = "Edit Cloudflare Workers";
 const RECREATE_HINT = `，请重建（选 ${TEMPLATE_HINT}）。`;
@@ -28,12 +28,6 @@ export const saveCfToken = token => {
 	if (clean) Storage.setItem(CF_TOKEN_KEY, clean);
 	else Storage.removeItem(CF_TOKEN_KEY);
 };
-
-/** 默认的 Cloudflare Worker 单文件下载地址（构建时可随 SCRIPT_BASE 自动指向自己的 fork） */
-const DEFAULT_WORKER_URL =
-	typeof __SIRI_LLM_WORKER_URL__ === "string" && __SIRI_LLM_WORKER_URL__
-		? __SIRI_LLM_WORKER_URL__
-		: "https://raw.githubusercontent.com/SirilLM/siri-llm/main/worker/dist/cloudflare-worker.js";
 
 const isOk = r => r.status >= 200 && r.status < 300;
 const isAuthErr = r => r.status === 401 || r.status === 403;
@@ -58,7 +52,7 @@ function cfAuthError(res) {
 	}
 	if (/not[_ ]?before|not yet valid/i.test(raw)) return { specific: true, error: `CF 令牌未到生效时间（${detail}），请改 TTL。` };
 	if (/expir|revoked|disabled|inactive/i.test(raw)) return { specific: true, error: `CF 令牌已过期或停用（${detail}）${RECREATE_HINT}` };
-	if (res.status === 403) return { specific: false, error: `CF 令牌权限不足或被 IP 过滤（${detail}），请选 ${TEMPLATE_HINT}（All accounts）并查 IP 过滤。` };
+	if (res.status === 403) return { specific: false, error: `CF 令牌权限不足或被 IP 过滤（${detail}），请选 ${TEMPLATE_HINT} 并检查目标账号和 IP 过滤。` };
 	return { specific: false, error: `CF 令牌无效或已过期（${detail}），请查 TTL/IP 过滤并选 ${TEMPLATE_HINT}。` };
 }
 
@@ -97,11 +91,11 @@ function buildWorkerMultipart({ metadata, script }) {
 
 /**
  * 通过 Cloudflare REST API 在用户自己的账号下一键部署流式 Worker（含随机 STREAM_TOKEN 与免费 SQLite Durable Object）。
- * Cloudflare API 令牌只在本次调用期间用于请求 api.cloudflare.com，不落盘、不打日志、不返回给前端。
- * @param {{cfToken:string,accountId?:string,scriptName?:string,streamToken?:string,workerUrl?:string,policy?:string,timeout?:number,cfApi?:string}} options
+ * Cloudflare API 令牌只用于请求 Cloudflare 管理接口，不写入 Worker。
+ * @param {{cfToken:string,accountId?:string,scriptName?:string,current?:{url:string,token:string},policy?:string,timeout?:number,cfApi?:string}} options
  * @returns {Promise<{ok:true,url:string,streamToken:string,accountId:string,subdomain:string,scriptName:string,storage:string}|{ok:false,error:string}>}
  */
-export async function deployCloudflareWorker({ cfToken, accountId = "", scriptName = DEFAULT_SCRIPT_NAME, streamToken = "", workerUrl = DEFAULT_WORKER_URL, policy = "", timeout = 50, cfApi = CF_API }) {
+export async function deployCloudflareWorker({ cfToken, accountId = "", scriptName = DEFAULT_SCRIPT_NAME, current, policy = "", timeout = 50, cfApi = CF_API }) {
 	const fail = error => ({ ok: false, error });
 	const token = String(cfToken ?? "")
 		.trim()
@@ -171,22 +165,10 @@ export async function deployCloudflareWorker({ cfToken, accountId = "", scriptNa
 			return fail(isAuthErr(sub) ? cfAuthError(sub).error : `查子域失败：${cfErrorMessage(sub.status, sub.text)}`);
 		}
 
-		// 3. 下载最新构建好的单文件 Cloudflare Worker
-		const remainDownload = left();
-		if (remainDownload < MIN_STEP_SECONDS) return fail("部署超时，请重试。");
-		let scriptRes;
-		try {
-			scriptRes = await fetch({ url: workerUrl, method: "GET", headers: { Accept: "text/javascript, */*", "User-Agent": USER_AGENT }, timeout: remainDownload, ...optPolicy });
-		} catch (error) {
-			return fail(`下载 Worker 失败：${failureText(error)}`);
-		}
-		const script = typeof scriptRes.body === "string" ? scriptRes.body : "";
-		if (!isOk(scriptRes) || script.length < MIN_WORKER_BYTES || script.length > MAX_WORKER_BYTES || !script.includes("SiriStreamStore")) {
-			return fail(`下载 Worker 异常（HTTP ${scriptRes.status}）。`);
-		}
-
-		// 4. 上传 Worker + 绑定随机访问令牌与免费 SQLite Durable Object
-		const finalStreamToken = String(streamToken ?? "").trim() || randomHex(32);
+		// 3. 上传面板自带的 Worker，绑定独立访问令牌与 SQLite Durable Object。
+		const script = await workerSource();
+		const url = "https://" + name + "." + subdomain + ".workers.dev";
+		const finalStreamToken = current?.url === url ? current.token : randomToken();
 		const secretBinding = { type: "secret_text", name: "STREAM_TOKEN", text: finalStreamToken };
 		const doBinding = { type: "durable_object_namespace", name: "STORE", class_name: "SiriStreamStore" };
 		const scriptPath = `/accounts/${resolvedAccount}/workers/scripts/${encodeURIComponent(name)}`;
@@ -211,12 +193,12 @@ export async function deployCloudflareWorker({ cfToken, accountId = "", scriptNa
 		if (isAuthErr(up)) return fail(cfAuthError(up).error);
 		if (!isOk(up) || !up.json?.success) return fail(`上传失败：${cfErrorMessage(up.status, up.text)}`);
 
-		// 5. 启用 workers.dev 公网路由
+		// 4. 启用 workers.dev 公网路由
 		const enabled = await requestCF(`${scriptPath}/subdomain`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled: true, previews_enabled: false }) });
 		if (isAuthErr(enabled)) return fail(cfAuthError(enabled).error);
 		if (!isOk(enabled) || !enabled.json?.success) return fail(`启用域名失败：${cfErrorMessage(enabled.status, enabled.text)}`);
 
-		return { ok: true, url: `https://${name}.${subdomain}.workers.dev`, streamToken: finalStreamToken, accountId: resolvedAccount, subdomain, scriptName: name, storage };
+		return { ok: true, url, streamToken: finalStreamToken, accountId: resolvedAccount, subdomain, scriptName: name, storage };
 	} catch (error) {
 		return fail(error?.message ?? String(error));
 	}

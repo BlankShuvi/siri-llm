@@ -15,7 +15,8 @@
 		"node": ">=20.3"
 	},
 	"dependencies": {
-		"@nsnanocat/util": "^2.7.5"
+		"@nsnanocat/util": "^2.7.5",
+		"fflate": "0.8.4"
 	},
 	"devDependencies": {
 		"esbuild": "^0.28.2"
