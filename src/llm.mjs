@@ -143,7 +143,7 @@ export function mergeHeaders(base, extra) {
  * @param {Record<string, string>} [defaults] 这类请求自己要带的头，如 Content-Type
  * @returns {Record<string, string>} 请求头
  */
-export const requestHeaders = (cfg, defaults = {}) => mergeHeaders({ ...defaults, Accept: "application/json", "User-Agent": cfg.userAgent || USER_AGENT, ...authHeaders(cfg) }, cfg.headers);
+export const requestHeaders = (cfg, defaults = {}) => mergeHeaders({ Accept: "application/json", ...defaults, "User-Agent": cfg.userAgent || USER_AGENT, ...authHeaders(cfg) }, cfg.headers);
 
 /** 发给对话模型前去掉本地生成图引用（仅用于本地改图，不能作为 assistant 图片发给上游） */
 const modelParts = parts => parts.filter(part => part.type !== "image_ref");

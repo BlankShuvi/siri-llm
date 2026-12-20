@@ -115,8 +115,9 @@ test("切换流式地址不复用旧令牌，非本机 HTTP 和含凭据地址�
 });
 
 test("端到端流式对话 + 加密多轮追问 + 思考过滤 + 联网引用卡片", async t => {
-	const llm = await startStreamLLM(async (_, res, body, callIndex) => {
+	const llm = await startStreamLLM(async (req, res, body, callIndex) => {
 		assert.equal(body.stream, true, "流式模式向上游发 stream:true");
+		assert.equal(req.headers.accept, "text/event-stream");
 		res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8" });
 		if (callIndex === 1) {
 			res.write(sseChunk({ choices: [{ delta: { content: "<think>内部推理" } }] }));
